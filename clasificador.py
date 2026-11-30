@@ -28,6 +28,7 @@ from config import (
     COLS_CLASIFICACION,
     COLS_DATOS,
     COLS_DUPLICADOS,
+    COLS_LOTE,
     COLS_ESTATUS,
     COLS_PRIORIDAD_1,
     COLS_VALIDACION,
@@ -295,9 +296,10 @@ def llamar_gemini(prompt: str, api_key: str) -> str | None:
     for intento in range(MAX_REINTENTOS + 1):
         try:
             resp = requests.post(url, json=payload, timeout=60)
-            if resp.status_code == 429:
+            if resp.status_code in (429, 503):
                 espera = 2 ** (intento + 2)
-                print(f"   ⏳ Rate limit, esperando {espera}s …")
+                motivo = "Rate limit" if resp.status_code == 429 else "Servicio no disponible"
+                print(f"   ⏳ {motivo} ({resp.status_code}), esperando {espera}s …")
                 time.sleep(espera)
                 continue
             resp.raise_for_status()
@@ -376,9 +378,10 @@ def llamar_groq(prompt: str, api_key: str) -> str | None:
             resp = requests.post(
                 GROQ_API_URL, json=payload, headers=headers, timeout=60,
             )
-            if resp.status_code == 429:
+            if resp.status_code in (429, 503):
                 espera = 2 ** (intento + 2)
-                print(f"   ⏳ Groq rate limit, esperando {espera}s …")
+                motivo = "rate limit" if resp.status_code == 429 else "servicio no disponible"
+                print(f"   ⏳ Groq {motivo} ({resp.status_code}), esperando {espera}s …")
                 time.sleep(espera)
                 continue
             resp.raise_for_status()
@@ -611,10 +614,49 @@ def detectar_duplicados(
 
 
 # ═══════════════════════════════════════════════════════════
+# CONTROL DE LOTES
+# ═══════════════════════════════════════════════════════════
+
+def obtener_siguiente_lote(webapp_url: str,
+                           hoja: str = "Validacion") -> tuple[int, str]:
+    """Lee la hoja de validación y calcula el siguiente número de lote.
+
+    Returns:
+        (numero_lote, etiqueta)  — ej. (3, "Lote 3 — 01/12/2026")
+    """
+    from datetime import timedelta
+
+    # Fecha en hora Ecuador (UTC-5)
+    ec_ahora = datetime.now(timezone(timedelta(hours=-5)))
+    fecha_ec = ec_ahora.strftime("%d/%m/%Y")
+
+    try:
+        registros = leer_desde_sheets(webapp_url, hoja)
+        if not registros:
+            return 1, f"Lote 1 — {fecha_ec}"
+
+        max_lote = 0
+        for reg in registros:
+            lote_str = str(reg.get("lote_procesamiento", ""))
+            match = re.search(r"Lote\s+(\d+)", lote_str)
+            if match:
+                num = int(match.group(1))
+                if num > max_lote:
+                    max_lote = num
+
+        nuevo = max_lote + 1
+        return nuevo, f"Lote {nuevo} — {fecha_ec}"
+    except Exception as e:
+        print(f"   ⚠️  No se pudo leer lote anterior: {e}")
+        return 1, f"Lote 1 — {fecha_ec}"
+
+
+# ═══════════════════════════════════════════════════════════
 # ARMADO DE FILAS DE SALIDA
 # ═══════════════════════════════════════════════════════════
 
-def armar_fila(noticia: dict, clasif: dict, dup_info: dict | None) -> dict:
+def armar_fila(noticia: dict, clasif: dict, dup_info: dict | None,
+               lote_str: str = "") -> dict:
     """Arma una fila con todas las columnas para escribir en Sheets."""
     ahora = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
 
@@ -630,6 +672,9 @@ def armar_fila(noticia: dict, clasif: dict, dup_info: dict | None) -> dict:
     fila["prioridad"] = noticia.get("prioridad_origen", "") or clasif.get("prioridad", "MEDIA")
     # texto_publicacion: copiado de Captura para revisión inmediata del evaluador
     fila["texto_publicacion"] = noticia.get("texto_publicacion", "")[:5000]
+
+    # === Sección LOTE ===
+    fila["lote_procesamiento"] = lote_str
 
     # === Sección CLASIFICACIÓN LLM ===
     fila["tematica_principal"] = clasif.get("tematica_principal", "")
@@ -816,6 +861,10 @@ def main():
     print(f"Modo: {modo_txt}")
     print("=" * 60)
 
+    # ── Calcular número de lote (lee Validación para saber el último) ──
+    num_lote, lote_str = obtener_siguiente_lote(webapp_url, args.hoja_destino)
+    print(f"📦 {lote_str}")
+
     registros = leer_desde_sheets(webapp_url, args.hoja)
     if not registros:
         print("⚠️  No se encontraron noticias para clasificar")
@@ -883,7 +932,7 @@ def main():
     filas = []
     for noticia, clasif in zip(noticias, clasificaciones):
         dup_info = duplicados_map.get(noticia["id_publicacion"])
-        fila = armar_fila(noticia, clasif, dup_info)
+        fila = armar_fila(noticia, clasif, dup_info, lote_str)
         filas.append(fila)
 
     # ── Escribir a Sheets ──
@@ -901,6 +950,7 @@ def main():
 
     print("\n" + "=" * 60)
     print("RESUMEN")
+    print(f"  {lote_str}")
     print(f"  Total clasificadas: {len(filas)}")
     print("  Prioridad (origen Captura):")
     for p in ["ALTA", "MEDIA", "BAJA"]:
