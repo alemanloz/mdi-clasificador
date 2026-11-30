@@ -145,6 +145,10 @@ COLS_DATOS = [
     "prioridad", "texto_publicacion",
 ]
 
+# Columna de control de lote — cada ejecución (lunes / jueves) = un lote secuencial.
+# Formato: "Lote N — DD/MM/YYYY"  (fecha en hora Ecuador UTC-5).
+COLS_LOTE = ["lote_procesamiento"]
+
 _COLS_TEMAS = []
 for _t in TEMAS:
     _COLS_TEMAS.extend([f"tema_{_t}", f"{_t}_valor", f"{_t}_tipo_valor"])
@@ -177,7 +181,7 @@ COLS_VALIDACION = [
 COLS_ESTATUS = ["estatus_notificacion"]
 
 TODAS_COLUMNAS = (
-    COLS_DATOS + COLS_CLASIFICACION + COLS_VERIFICACION_HUMANA
+    COLS_DATOS + COLS_LOTE + COLS_CLASIFICACION + COLS_VERIFICACION_HUMANA
     + COLS_PRIORIDAD_1 + COLS_DUPLICADOS + COLS_VALIDACION + COLS_ESTATUS
 )
 
@@ -196,9 +200,10 @@ GEMINI_API_URL = (
 # ═══════════════════════════════════════════════════════════
 # GROQ (fallback cuando Gemini falla)
 # ═══════════════════════════════════════════════════════════
-# Free tier permanente: 14,400 req/día, 30 RPM, sin tarjeta.
+# Free tier permanente: 30 RPM, 1 000 RPD (modelos grandes), sin tarjeta.
 # Endpoint compatible con OpenAI (chat/completions).
-GROQ_MODEL = "llama-3.3-70b-versatile"
+# Modelos gratuitos (nov 2026): openai/gpt-oss-120b, qwen/qwen3.8-27b
+GROQ_MODEL = "openai/gpt-oss-120b"
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 # ═══════════════════════════════════════════════════════════
@@ -304,7 +309,7 @@ Si NO hay noticias duplicadas, responde: {{"grupos": []}}"""
 # LÍMITES
 # ═══════════════════════════════════════════════════════════
 MAX_TEXTO_LLM = 8000
-PAUSA_ENTRE_LLM = 4         # segundos entre llamadas a LLM
-MAX_REINTENTOS = 2
-MAX_REINTENTOS_GROQ = 1     # menos reintentos para el fallback
+PAUSA_ENTRE_LLM = 5         # segundos entre llamadas a LLM (más margen para 503)
+MAX_REINTENTOS = 3           # más reintentos para manejar 503 temporales de Gemini
+MAX_REINTENTOS_GROQ = 2      # GPT-OSS-120B es modelo grande, darle margen
 MAX_REGISTROS_POR_ENVIO = 25  # filas por POST al Web App
