@@ -505,6 +505,15 @@ def clasificar_noticia(noticia: dict, api_key: str,
         f"{noticia.get('texto_publicacion', '')}"
     ).lower()
 
+    # Red de seguridad para entes_mencionados: escanea el texto buscando
+    # cualquier ente del diccionario ENTES y lo agrega si el LLM lo omitió.
+    # Esto compensa cuando el LLM no detecta menciones como fuente o cita.
+    for ente_nombre, palabras in ENTES.items():
+        if ente_nombre in entes:
+            continue
+        if any(p in texto_completo for p in palabras):
+            entes.append(ente_nombre)
+
     prioridad = _calcular_prioridad(tema_p, entes, cifras, texto_completo)
 
     # prioridad_1: preferir la del LLM; fallback a cálculo local
