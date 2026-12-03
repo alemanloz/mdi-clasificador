@@ -27,11 +27,11 @@ TEMAS = [
 # ENTES GUBERNAMENTALES
 # ═══════════════════════════════════════════════════════════
 ENTES = {
-    "Presidencia": ["presidencia", "presidente", "noboa",
+    "Presidencia": ["presidencia", "presidente", "noboa","daniel noboa",
                     "decreto ejecutivo", "gobierno nacional"],
-    "Ministerio del Interior": ["ministerio del interior",
+    "Ministerio del Interior": ["ministerio del interior", "john reimberg",
                                 "ministro del interior", "reimberg"],
-    "Policía Nacional": ["policía nacional", "policía",
+    "Policía Nacional": ["policía nacional", "policía", "policía nacional del ecuador",
                          "comandante general"],
     "Ministerio de Defensa Nacional": ["ministerio de defensa nacional",
                                        "fuerzas armadas", "ejército",
