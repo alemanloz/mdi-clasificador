@@ -96,6 +96,36 @@ PATRON_CIFRAS = (
     r"detenidos?|toneladas?|kilos?|armas?)"
 )
 
+# Patrón para detectar cifras escritas en LETRAS, seguidas de sustantivo
+# relacionado al tema de seguridad (red de seguridad para el LLM).
+PATRON_CIFRAS_EN_LETRAS = (
+    r"\b(uno|una|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|"
+    r"once|doce|trece|catorce|quince|dieciseis|diecis[eé]is|diecisiete|"
+    r"dieciocho|diecinueve|veinte|veintiuno|veintid[oó]s|veintitr[eé]s|"
+    r"treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|"
+    r"ciento|cientos|mil|miles|mill[oó]n|millones|par|pareja|docena|"
+    r"docenas|decena|decenas|centenar|centenares|millar|millares|"
+    r"medio|media)\s+"
+    r"(muertos?|v[ií]ctimas?|heridos?|detenidos?|ca[ií]dos?|asesinad[oa]s?|"
+    r"homicidios?|femicidios?|robos?|asaltos?|armas?|municiones?|balas?|"
+    r"drogas?|coca[ií]nas?|kilos?|toneladas?|operativos?|allanamientos?|"
+    r"desaparecid[oa]s?|casos?|personas?|hombres?|mujer(?:es)?|menores?|"
+    r"cuerpos?|cad[aá]veres?|cr[ií]men(?:es)?|incautaciones?|capturas?|"
+    r"aprehensiones?|procesad[oa]s?|sentenciad[oa]s?|hurtos?|"
+    r"extorsiones?|secuestros?|reclusos?|delincuentes?|criminales?)"
+)
+
+# Palabras que indican una cifra escrita en letras.  Lista plana usada
+# por la red de seguridad para chequeo rápido.
+NUMEROS_EN_LETRAS = [
+    "uno", "una", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho",
+    "nueve", "diez", "once", "doce", "trece", "catorce", "quince",
+    "dieciséis", "dieciseis", "diecisiete", "dieciocho", "diecinueve",
+    "veinte", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta",
+    "ochenta", "noventa", "cien", "ciento", "mil", "millón", "millon",
+    "millones", "docena", "decena", "centenar", "millar",
+]
+
 # ═══════════════════════════════════════════════════════════
 # PRE-FILTRO DE LECTURA — Columna de prioridad en hoja origen
 # ═══════════════════════════════════════════════════════════
@@ -113,6 +143,9 @@ PRIORIDADES_PERMITIDAS = ["ALTA", "MEDIA"]
 # ═══════════════════════════════════════════════════════════
 # PRIORIZACIÓN (cálculo interno del clasificador)
 # ═══════════════════════════════════════════════════════════
+# "prioridad" (col F) — usada por _calcular_prioridad() para el campo
+# de prioridad general. Sigue contemplando Policía Nacional como ente
+# que eleva a ALTA, porque es la prioridad "contextual" general.
 ENTES_PRIORIZACION_ALTA = [
     "Presidencia",
     "Ministerio del Interior",
@@ -123,18 +156,32 @@ PALABRAS_ENTES_ALTA = []
 for _e in ENTES_PRIORIZACION_ALTA:
     PALABRAS_ENTES_ALTA.extend(ENTES[_e])
 
-# Entes cuya SOLA MENCIÓN en la noticia (aunque no sean actores
-# directos ni la fuente de la declaración) eleva prioridad_1 a ALTA.
-# Se excluye Policía Nacional porque es demasiado recurrente y haría
-# el filtro ineficiente.
-ENTES_MENCION_ALTA = [
+# "prioridad_1" (col BD) — entes que elevan a ALTA. Son únicamente la
+# Presidencia (Presidente / Noboa) y el Ministerio del Interior (Ministro
+# / Reimberg). Si la noticia menciona cualquiera de estos DOS + cifras
+# numéricas del tema, se categoriza ALTA.
+ENTES_ELEVAN_PRIORIDAD_1 = [
     "Presidencia",
     "Ministerio del Interior",
 ]
 
-PALABRAS_ENTES_MENCION_ALTA = []
-for _e in ENTES_MENCION_ALTA:
-    PALABRAS_ENTES_MENCION_ALTA.extend(ENTES[_e])
+PALABRAS_ENTES_ELEVAN_P1 = []
+for _e in ENTES_ELEVAN_PRIORIDAD_1:
+    PALABRAS_ENTES_ELEVAN_P1.extend(ENTES[_e])
+
+# Entes que elevan solo a MEDIA (Policía Nacional + resto) — útiles para
+# contrastar valores con BD pero de menor nivel jerárquico que Presidencia
+# o Ministerio del Interior.
+ENTES_ELEVAN_MEDIA = [
+    "Policía Nacional",
+    "Ministerio de Defensa Nacional",
+    "SNAI",
+    "ECU 911",
+]
+
+PALABRAS_ENTES_ELEVAN_MEDIA = []
+for _e in ENTES_ELEVAN_MEDIA:
+    PALABRAS_ENTES_ELEVAN_MEDIA.extend(ENTES[_e])
 
 PATRONES_VALORES_COMPARATIVOS = [
     r'\d+\s*(%|por\s*ciento)',
@@ -255,36 +302,48 @@ Temáticas de seguridad (datos abiertos MDI/DEES): homicidios_intencionales, toq
 estados_de_excepcion, robos, narcotrafico, armas_explosivos, femicidio, operativos,
 demas_detenciones, personas_desaparecidas, trata_de_personas, trafico_ilicito_migrantes, otros_delitos.
 
-INSTRUCCIONES IMPORTANTES PARA EXTRAER VALORES NUMÉRICOS:
+INSTRUCCIONES CRÍTICAS PARA EXTRAER VALORES NUMÉRICOS (léelas con atención):
 - Lee y comprende TODO el contexto de la noticia, no solo busques dígitos.
-- Los valores numéricos pueden aparecer escritos en LETRAS: "tres muertos" = 3,
-  "una tonelada" = 1, "dos detenidos" = 2, "medio centenar" = 50, "una decena" = 10,
-  "un par" = 2, "docena" = 12, "centenar" = 100, "millar" = 1000.
-- Convierte SIEMPRE los números en letras a su equivalente numérico en el campo "valor".
-- Si la noticia dice "decomisaron tres armas", el valor es 3, no null.
+- Los valores numéricos APARECEN A MENUDO ESCRITOS EN LETRAS. Debes detectarlos y
+  convertirlos a número en el campo "valor":
+    * "un hombre fue asesinado"      → valor = 1
+    * "tres muertos"                 → valor = 3
+    * "cuatro detenidos"             → valor = 4
+    * "una tonelada de cocaína"      → valor = 1 (unidad: tonelada)
+    * "medio centenar de operativos" → valor = 50
+    * "una decena de capturas"       → valor = 10
+    * "un par de armas"              → valor = 2
+    * "docena de víctimas"           → valor = 12
+    * "centenar de personas"         → valor = 100
+    * "millar de municiones"         → valor = 1000
+- NUNCA devuelvas valor=null cuando el texto contiene una cifra en letras. Siempre
+  conviértela. Si hay varias cifras del mismo tema, suma o toma la más representativa.
 - Si la noticia menciona un evento sin cifra explícita (ej. "un hombre fue asesinado"),
   el valor es 1.
 - "tipo_valor" debe ser: "absoluto" (cantidad), "porcentaje" (%), "tasa" (por 100mil hab),
   o "comparativo" (aumento/disminución respecto a otro periodo).
 
-CLASIFICACIÓN DE PRIORIDAD_1 (distinta de la columna "prioridad" que viene de Captura):
-- "ALTA" — se cumple CUALQUIERA de estos dos criterios:
-  (a) La noticia tiene al menos una temática de seguridad Y menciona explícitamente a alguno de
-      estos entes como ACTOR, FUENTE o PROTAGONISTA: Presidencia, Ministerio del Interior,
-      Policía Nacional, Ministerio de Defensa Nacional, SNAI, ECU 911 u otra institución
-      gubernamental de seguridad.
-  (b) La noticia tiene al menos una temática de seguridad Y simplemente MENCIONA a la
-      "Presidencia" (presidente, Noboa, decreto ejecutivo, gobierno nacional) o al
-      "Ministerio del Interior" (ministro del Interior, Reimberg), aunque NO sean ellos quienes
-      declararon ni sean la fuente del dato — basta con que aparezcan citados, como fuente de
-      estadísticas, como referencia o en cualquier parte del texto. IMPORTANTE: Si la noticia
-      menciona a la Policía Nacional como única institución, NO aplica esta regla (b) — aplicaría
-      solo la regla (a).
-- "MEDIA": la noticia tiene al menos una temática de seguridad Y además contiene valores
-  comparativos (al menos dos cifras numéricas con temporalidad que permitan contrastar, como
-  "aumentó de 10 a 15", "en 2024 fueron 50 vs 70 en 2025", "bajó un 20%", o cualquier
-  comparación entre periodos o cifras contrastables con datos oficiales del MDI).
-- "BAJA": todo lo que no cumple los criterios de ALTA ni MEDIA.
+CLASIFICACIÓN DE PRIORIDAD_1 (distinta de la columna "prioridad" que viene de Captura).
+Devuelve UNO de estos tres valores: "ALTA", "MEDIA", o "" (cadena vacía).
+
+Requisito MÍNIMO para asignar categoría (ALTA o MEDIA):
+  (1) La noticia debe contener CIFRAS numéricas del tema (en dígitos o en letras:
+      "tres muertos", "una tonelada", "40%" valen por igual).
+  (2) La noticia debe mencionar AL MENOS UN ENTE institucional.
+Si falta cualquiera de los dos requisitos → prioridad_1 = "" (cadena vacía). La
+noticia no se puede contrastar contra bases de datos y queda pendiente de revisión.
+
+Si se cumplen los dos requisitos:
+- "ALTA" — la noticia menciona a la PRESIDENCIA (presidente, Noboa, decreto ejecutivo,
+  gobierno nacional) o al MINISTERIO DEL INTERIOR (ministro del Interior, Reimberg),
+  ya sea como actor, fuente, o simple mención. Basta con que aparezcan citados en
+  cualquier parte del texto. Si la noticia menciona AMBOS (Presidente Y Ministro) junto
+  con otros entes (ej. Policía), SIGUE siendo ALTA — el de más alto rango prevalece.
+- "MEDIA" — la noticia menciona ÚNICAMENTE a la Policía Nacional, al Ministerio de
+  Defensa Nacional, al SNAI o al ECU 911 (uno o varios de estos), pero NO menciona a
+  Presidencia ni al Ministerio del Interior.
+
+NO uses "BAJA" — esa categoría se eliminó.
 
 Responde EXACTAMENTE con este formato JSON (sin texto adicional):
 {{
@@ -292,7 +351,7 @@ Responde EXACTAMENTE con este formato JSON (sin texto adicional):
   "tematicas_detectadas": ["tema1", "tema2"],
   "entes_mencionados": ["ente1", "ente2"],
   "tiene_cifras_comparativas": true/false,
-  "prioridad_1": "ALTA/MEDIA/BAJA",
+  "prioridad_1": "ALTA o MEDIA o cadena vacía (sin BAJA)",
   "homicidios_intencionales": {{"detectado": "SI/NO", "valor": null, "tipo_valor": null}},
   "toques_de_queda": {{"detectado": "SI/NO", "valor": null, "tipo_valor": null}},
   "estados_de_excepcion": {{"detectado": "SI/NO", "valor": null, "tipo_valor": null}},

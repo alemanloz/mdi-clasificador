@@ -34,6 +34,8 @@ from config import (
     COLS_VALIDACION,
     COLS_VERIFICACION_HUMANA,
     ENTES,
+    ENTES_ELEVAN_MEDIA,
+    ENTES_ELEVAN_PRIORIDAD_1,
     ENTES_PRIORIZACION_ALTA,
     GEMINI_API_URL,
     GEMINI_MODEL,
@@ -44,8 +46,10 @@ from config import (
     MAX_REINTENTOS_GROQ,
     MAX_TEXTO_LLM,
     PALABRAS_ENTES_ALTA,
-    PALABRAS_ENTES_MENCION_ALTA,
+    PALABRAS_ENTES_ELEVAN_P1,
+    PALABRAS_ENTES_ELEVAN_MEDIA,
     PATRON_CIFRAS,
+    PATRON_CIFRAS_EN_LETRAS,
     PATRONES_TEMAS,
     PATRONES_VALORES_COMPARATIVOS,
     PAUSA_ENTRE_LLM,
@@ -295,10 +299,12 @@ def clasificar_regex(noticia: dict) -> dict:
         tematica_principal, entes_detectados, tiene_cifras, texto_lower
     )
 
-    # prioridad_1: tema+ente=ALTA, tema+cifras_comparativas=MEDIA, resto=BAJA
-    # (incluye regla (b): tema + mención de Presidencia/Ministerio del Interior)
+    # prioridad_1 con reglas nuevas: ALTA (Presidencia/MDI + cifras),
+    # MEDIA (otros entes + cifras), "" (sin cifras o sin ente).
+    valor_tema = detalles_temas.get(tematica_principal, {}).get("valor")
     prioridad_1 = _calcular_prioridad_1(
-        tematica_principal, entes_detectados, tiene_cifras, texto_lower
+        tematica_principal, entes_detectados, tiene_cifras, texto_lower,
+        valor_tema=valor_tema,
     )
 
     return {
@@ -516,21 +522,17 @@ def clasificar_noticia(noticia: dict, api_key: str,
 
     prioridad = _calcular_prioridad(tema_p, entes, cifras, texto_completo)
 
-    # prioridad_1: preferir la del LLM; fallback a cálculo local
-    prioridad_1_llm = str(datos.get("prioridad_1", "")).upper()
-    if prioridad_1_llm in ("ALTA", "MEDIA", "BAJA"):
-        prioridad_1 = prioridad_1_llm
-    else:
-        prioridad_1 = _calcular_prioridad_1(
-            tema_p, entes, cifras, texto_completo,
-        )
-
-    # Red de seguridad: si el LLM devolvió MEDIA o BAJA pero el texto menciona
-    # a Presidencia o Ministerio del Interior, upgrade a ALTA (regla b).
-    # Esto compensa cuando el LLM no capta menciones como cita/fuente.
-    if prioridad_1 != "ALTA" and tema_p in TEMAS and tema_p != "otros_delitos":
-        if any(p in texto_completo for p in PALABRAS_ENTES_MENCION_ALTA):
-            prioridad_1 = "ALTA"
+    # prioridad_1: SIEMPRE se calcula localmente con reglas estrictas.
+    # Devuelve "ALTA", "MEDIA" o "" (vacío) según:
+    # - Requisito mínimo: tema + cifras del tema + algún ente
+    # - ALTA si menciona Presidencia o Ministerio del Interior
+    # - MEDIA si solo menciona Policía/Defensa/SNAI/ECU 911
+    # El valor del tema principal se pasa para que el cálculo de cifras
+    # pueda considerar lo que el LLM ya extrajo.
+    valor_tema = detalles.get(tema_p, {}).get("valor")
+    prioridad_1 = _calcular_prioridad_1(
+        tema_p, entes, cifras, texto_completo, valor_tema=valor_tema,
+    )
 
     return {
         "tematica_principal": tema_p,
@@ -576,39 +578,134 @@ def _calcular_prioridad(
     return "BAJA"
 
 
+# Patrones permisivos para detección genérica de cifras.
+# Como el tema de seguridad ya está confirmado (homicidios, narcotráfico,
+# etc.), cualquier número razonable en el texto cuenta como cifra del tema.
+# El año (2020-2030) se excluye para evitar falsos positivos.
+_PATRON_DIGITO = re.compile(
+    r'\b(?!(?:19|20)\d{2}\b)\d{1,7}(?:[\.,]\d+)?\b'
+)
+# NOTA: "uno/una/un" quedan FUERA del patrón genérico porque son artículos
+# indefinidos muy comunes ("un discurso", "una entrevista") que darían
+# falsos positivos. Esos casos como "un hombre fue asesinado" los detecta
+# el LLM directamente (devuelve valor=1 en el detalle del tema) o el
+# patrón contextual PATRON_CIFRAS_EN_LETRAS (que exige sustantivo del tema).
+_PATRON_NUMERO_LETRAS = re.compile(
+    r'\b(?:dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|'
+    r'once|doce|trece|catorce|quince|dieciseis|diecis[eé]is|diecisiete|'
+    r'dieciocho|diecinueve|veinte|veintiuno|veintid[oó]s|veintitr[eé]s|'
+    r'treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|'
+    r'ciento|cientos|mil|miles|mill[oó]n|mill[oó]nes|par(?:eja)?|docena|'
+    r'docenas|decena|decenas|centenar|centenares|millar|millares|'
+    r'medio|media)\b',
+    re.IGNORECASE
+)
+
+
+def _tiene_cifras_del_tema(
+    valor_tema,
+    cifras_comparativas: bool,
+    texto_lower: str,
+) -> bool:
+    """Decide si la noticia contiene cifras numéricas relacionadas al tema.
+
+    Como el tema de seguridad ya se validó aparte, cualquier cifra razonable
+    en el texto cuenta como cifra del tema. Chequea cuatro fuentes:
+      1) el LLM extrajo un valor numérico para el tema principal
+      2) el LLM marcó tiene_cifras_comparativas = true
+      3) el texto contiene cualquier dígito (excepto años 19xx/20xx sueltos)
+      4) el texto contiene un número escrito en LETRAS (tres, una, docena…)
+    """
+    # (1) valor del LLM
+    if valor_tema is not None and str(valor_tema).strip() not in ("", "null"):
+        try:
+            float(str(valor_tema).replace(",", ""))
+            return True
+        except (ValueError, TypeError):
+            pass
+
+    # (2) marca de comparativas del LLM
+    if cifras_comparativas:
+        return True
+
+    if not texto_lower:
+        return False
+
+    # (3) cualquier dígito en el texto (excepto años)
+    if _PATRON_DIGITO.search(texto_lower):
+        return True
+
+    # (4) cifras escritas en letras SIN artículos ("tres muertos", "docena"…).
+    # Los artículos un/una/uno están fuera por falsos positivos.
+    if _PATRON_NUMERO_LETRAS.search(texto_lower):
+        return True
+
+    # (5) red de seguridad contextual: "un/una/uno + sustantivo del tema"
+    # (ej. "una tonelada de cocaína", "un hombre fue asesinado").  Este
+    # patrón exige que después del artículo venga una palabra clave del
+    # tema de seguridad, así que evita los falsos positivos de "un discurso".
+    if re.search(PATRON_CIFRAS_EN_LETRAS, texto_lower):
+        return True
+
+    return False
+
+
 def _calcular_prioridad_1(
     tema: str,
     entes: list[str],
     cifras_comparativas: bool,
     texto_lower: str = "",
+    valor_tema=None,
 ) -> str:
-    """Calcula prioridad_1 (independiente de la prioridad copiada de Captura).
+    """Calcula prioridad_1 según la regla acordada con Gaby.
 
     Reglas:
-    - ALTA (a): tema de seguridad + al menos un ente gubernamental mencionado
-                por el LLM (actor, fuente o protagonista).
-    - ALTA (b): tema de seguridad + mención de Presidencia o Ministerio del
-                Interior en el texto (aunque no sean actores, basta la cita).
-                Se excluye Policía Nacional (demasiado recurrente).
-    - MEDIA:    tema de seguridad + cifras comparativas (contrastables con MDI).
-    - BAJA:     todo lo demás.
+    - Requisito MÍNIMO: tema de seguridad + cifras del tema + algún ente
+      mencionado. Si falta cualquiera de los tres → "" (cadena vacía).
+    - "ALTA": menciona a Presidencia o Ministerio del Interior.
+    - "MEDIA": menciona SOLO otros entes (Policía Nacional, Ministerio de
+      Defensa Nacional, SNAI, ECU 911) — sin Presidencia ni MDI.
+
+    Returns:
+        "ALTA", "MEDIA", o "" (cadena vacía si no se puede categorizar).
     """
+    # Debe haber tema real (no 'otros_delitos')
     es_tema_real = tema in TEMAS and tema != "otros_delitos"
+    if not es_tema_real:
+        return ""
 
-    # ALTA regla (a) — ente mencionado por el LLM
-    if es_tema_real and entes:
+    # Requisito 1 — Cifras numéricas del tema
+    if not _tiene_cifras_del_tema(valor_tema, cifras_comparativas, texto_lower):
+        return ""
+
+    # Requisito 2 — Al menos un ente mencionado.
+    # Chequea tanto la lista del LLM como palabras en el texto.
+    entes_alta = [e for e in entes if e in ENTES_ELEVAN_PRIORIDAD_1]
+    entes_media = [e for e in entes if e in ENTES_ELEVAN_MEDIA]
+
+    # Red de seguridad por escaneo de texto (por si el LLM los omitió)
+    if not entes_alta and texto_lower:
+        for ente_nombre in ENTES_ELEVAN_PRIORIDAD_1:
+            palabras = ENTES[ente_nombre]
+            if any(p in texto_lower for p in palabras):
+                entes_alta.append(ente_nombre)
+                break
+
+    if not entes_media and texto_lower:
+        for ente_nombre in ENTES_ELEVAN_MEDIA:
+            palabras = ENTES[ente_nombre]
+            if any(p in texto_lower for p in palabras):
+                entes_media.append(ente_nombre)
+                break
+
+    # ALTA gana sobre MEDIA cuando ambos están presentes
+    if entes_alta:
         return "ALTA"
-
-    # ALTA regla (b) — red de seguridad: escaneo de texto buscando Presidencia o
-    # Ministerio del Interior (incluso solo como cita o referencia).
-    if es_tema_real and texto_lower:
-        if any(p in texto_lower for p in PALABRAS_ENTES_MENCION_ALTA):
-            return "ALTA"
-
-    if es_tema_real and cifras_comparativas:
+    if entes_media:
         return "MEDIA"
 
-    return "BAJA"
+    # Sin ningún ente → sin categoría
+    return ""
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1017,6 +1114,48 @@ def main():
         print("\n⚠️  No quedan noticias tras filtrar por prioridad")
         sys.exit(0)
 
+    # ── Filtro por prioridad_1 ──
+    # Solo las noticias calificadas como ALTA o MEDIA se escriben en
+    # Validacion. Las de prioridad_1 vacía NO cumplen los requisitos
+    # para contraste (falta algún ente o cifras del tema) y se descartan.
+    noticias_filtradas = []
+    clasificaciones_filtradas = []
+    descartadas = []
+    for noticia, clasif in zip(noticias, clasificaciones):
+        p1 = (clasif.get("prioridad_1") or "").upper()
+        if p1 in ("ALTA", "MEDIA"):
+            noticias_filtradas.append(noticia)
+            clasificaciones_filtradas.append(clasif)
+        else:
+            descartadas.append((noticia, clasif))
+
+    total_inicial = len(noticias)
+    total_descartadas = len(descartadas)
+
+    print(f"\n🔍 Filtro por prioridad_1 (solo ALTA/MEDIA se escriben):")
+    print(f"   ✅ Pasan filtro:  {len(noticias_filtradas)}")
+    print(f"   🚫 Descartadas:   {total_descartadas}  "
+          f"(sin cifras del tema o sin ente institucional)")
+    if descartadas:
+        print(f"   Detalle de descartadas (hasta 15):")
+        for n, c in descartadas[:15]:
+            titulo = n.get("titulo", "")[:75]
+            tema = c.get("tematica_principal", "?")
+            entes_lst = c.get("entes_mencionados", [])
+            print(f"     - [{tema}] {titulo}")
+            print(f"       entes: {entes_lst if entes_lst else '(ninguno)'}")
+        if total_descartadas > 15:
+            print(f"     ... y {total_descartadas - 15} más")
+
+    noticias = noticias_filtradas
+    clasificaciones = clasificaciones_filtradas
+
+    if not noticias:
+        print("\n⚠️  Ninguna noticia cumple los requisitos para contraste "
+              "(todas quedaron con prioridad_1 vacía).")
+        print("   No se escribirá nada en Validacion.")
+        sys.exit(0)
+
     # ── Duplicados ──
     duplicados_map = {}
     if not args.sin_duplicados and not args.solo_regex and len(noticias) >= 2:
@@ -1040,19 +1179,21 @@ def main():
     for fila_r, c in zip(filas, clasificaciones):
         po = fila_r.get("prioridad", "?")
         conteo_origen[po] = conteo_origen.get(po, 0) + 1
-        p1 = c.get("prioridad_1", "BAJA")
+        p1 = (c.get("prioridad_1") or "").upper() or "(vacío)"
         conteo_p1[p1] = conteo_p1.get(p1, 0) + 1
 
     print("\n" + "=" * 60)
     print("RESUMEN")
     print(f"  {lote_str}")
-    print(f"  Total clasificadas: {len(filas)}")
+    print(f"  Noticias leídas:      {total_inicial}")
+    print(f"  Descartadas (p1=''):  {total_descartadas}")
+    print(f"  Escritas a Validacion: {len(filas)}")
     print("  Prioridad (origen Captura):")
     for p in ["ALTA", "MEDIA", "BAJA"]:
         if p in conteo_origen:
             print(f"    {p}: {conteo_origen[p]}")
-    print("  Prioridad_1 (calculada por LLM):")
-    for p in ["ALTA", "MEDIA", "BAJA"]:
+    print("  Prioridad_1 (calculada):")
+    for p in ["ALTA", "MEDIA"]:
         if p in conteo_p1:
             print(f"    {p}: {conteo_p1[p]}")
     if duplicados_map:
