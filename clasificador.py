@@ -68,16 +68,46 @@ def leer_desde_sheets(webapp_url: str, hoja: str | None = None) -> list[dict]:
         params["hoja"] = hoja
 
     print(f"📡 Leyendo noticias desde Sheets …")
+
+    # Paso 1 — petición HTTP (conexión, timeout, DNS, etc.)
     try:
         resp = requests.get(webapp_url, params=params, timeout=60,
                             allow_redirects=True)
-        resp.raise_for_status()
-        datos = resp.json()
     except requests.RequestException as e:
-        print(f"❌ Error al leer desde Sheets: {e}")
+        print(f"❌ Error de conexión al Web App: {e}")
+        print(f"   URL: {webapp_url[:80]}…")
         sys.exit(1)
-    except json.JSONDecodeError:
-        print(f"❌ Respuesta no es JSON válido: {resp.text[:300]}")
+
+    # Paso 2 — status HTTP
+    if resp.status_code >= 400:
+        print(f"❌ El Web App respondió HTTP {resp.status_code}")
+        print(f"   URL final tras redirecciones: {resp.url[:120]}")
+        print(f"   Primeros 400 caracteres de la respuesta:")
+        print(f"   {resp.text[:400]!r}")
+        sys.exit(1)
+
+    # Paso 3 — parseo JSON (capturado por su propia excepción)
+    try:
+        datos = resp.json()
+    except (ValueError, json.JSONDecodeError):
+        # Diagnóstico detallado: respuesta vacía, HTML de login,
+        # redirección perdida o Web App no publicado.
+        print("❌ La respuesta del Web App NO es JSON válido.")
+        print(f"   Status HTTP: {resp.status_code}")
+        print(f"   URL final tras redirecciones: {resp.url[:120]}")
+        print(f"   Content-Type: {resp.headers.get('Content-Type', '?')}")
+        print(f"   Longitud: {len(resp.text)} chars")
+        print(f"   Primeros 500 caracteres de la respuesta:")
+        print(f"   {resp.text[:500]!r}")
+        print()
+        print("   Causas comunes:")
+        print("   1) La URL del Web App apunta a una versión antigua")
+        print("      → En Apps Script: Implementar → Administrar")
+        print("        implementaciones → Editar → Nueva versión → Implementar.")
+        print("   2) El Web App no está publicado para 'Cualquier persona'")
+        print("      → En Implementar debe decir Acceso: 'Cualquier persona'.")
+        print("   3) La respuesta es una página HTML de inicio de sesión")
+        print("      → Reimplementar como 'Ejecutar como: Yo'.")
         sys.exit(1)
 
     if isinstance(datos, dict) and "error" in datos:
