@@ -679,6 +679,11 @@ def obtener_siguiente_lote(webapp_url: str,
                            hoja: str = "Validacion") -> tuple[int, str]:
     """Lee la hoja de validación y calcula el siguiente número de lote.
 
+    Si la hoja aún no existe (primera ejecución), devuelve Lote 1 en silencio.
+    No usa leer_desde_sheets() porque esa función hace sys.exit() ante
+    cualquier error, y aquí varios errores son recuperables (hoja vacía
+    o inexistente → simplemente es el primer lote).
+
     Returns:
         (numero_lote, etiqueta)  — ej. (3, "Lote 3 — 01/12/2026")
     """
@@ -688,8 +693,31 @@ def obtener_siguiente_lote(webapp_url: str,
     ec_ahora = datetime.now(timezone(timedelta(hours=-5)))
     fecha_ec = ec_ahora.strftime("%d/%m/%Y")
 
+    # Petición HTTP directa (no leer_desde_sheets) para poder tragarnos
+    # "Hoja no encontrada" como un caso normal, no un error fatal.
     try:
-        registros = leer_desde_sheets(webapp_url, hoja)
+        resp = requests.get(webapp_url, params={"hoja": hoja},
+                            timeout=60, allow_redirects=True)
+        if resp.status_code >= 400:
+            print(f"   ℹ️  No se pudo leer '{hoja}' (HTTP "
+                  f"{resp.status_code}); se inicia en Lote 1.")
+            return 1, f"Lote 1 — {fecha_ec}"
+
+        try:
+            datos = resp.json()
+        except (ValueError, json.JSONDecodeError):
+            print(f"   ℹ️  '{hoja}' no respondió JSON; se inicia en Lote 1.")
+            return 1, f"Lote 1 — {fecha_ec}"
+
+        # El Web App devuelve {"error": "Hoja 'X' no encontrada"} si la
+        # hoja de validación aún no se ha creado — ese es un caso normal
+        # en la primera ejecución, no un error.
+        if isinstance(datos, dict) and "error" in datos:
+            print(f"   ℹ️  Hoja '{hoja}' aún no existe "
+                  f"(primera ejecución); se inicia en Lote 1.")
+            return 1, f"Lote 1 — {fecha_ec}"
+
+        registros = datos.get("data", []) if isinstance(datos, dict) else []
         if not registros:
             return 1, f"Lote 1 — {fecha_ec}"
 
