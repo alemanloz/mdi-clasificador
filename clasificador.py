@@ -1062,20 +1062,12 @@ def main():
         print("⚠️  No se encontraron noticias para clasificar")
         sys.exit(0)
 
-    # ── Pre-filtro por prioridad de origen ──
-    col_prior = args.col_prioridad or COL_PRIORIDAD_ORIGEN
-    if not args.incluir_baja:
-        total_antes = len(registros)
-        registros = filtrar_por_prioridad_origen(
-            registros, col_prior, PRIORIDADES_PERMITIDAS
-        )
-        if not registros:
-            print("⚠️  No quedan noticias tras el pre-filtro de prioridad")
-            sys.exit(0)
-        print(f"📊 {len(registros)}/{total_antes} registros pasan el pre-filtro "
-              f"(col: '{col_prior}', permitidas: {PRIORIDADES_PERMITIDAS})")
-    else:
-        print("   ℹ️  Pre-filtro desactivado (--incluir-baja)")
+    # ── SIN pre-filtro por prioridad de origen ──
+    # Decisión: la columna "prioridad" de Captura proviene de un proceso
+    # externo poco fiable. El LLM evalúa TODAS las noticias; el único
+    # filtro vigente es el post-clasificación por prioridad_1 ALTA/MEDIA.
+    print(f"📊 {len(registros)} registros leídos de Captura "
+          f"(sin pre-filtro — se procesan todos)")
 
     noticias = preparar_noticias(registros)
     print(f"📋 {len(noticias)} noticias válidas")

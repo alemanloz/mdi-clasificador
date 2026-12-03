@@ -26,19 +26,23 @@ TEMAS = [
 # ═══════════════════════════════════════════════════════════
 # ENTES GUBERNAMENTALES
 # ═══════════════════════════════════════════════════════════
+# "Presidente" y "Ministro" son las PERSONAS (nombres propios).
+# "Presidencia" y "Ministerio del Interior" son las INSTITUCIONES.
+# Cualquiera de estos 4 eleva prioridad_1 a ALTA.
 ENTES = {
-    "Presidente": ["presidente", "noboa","daniel noboa"],
-    "Presidencia": ["presidencia",
-                    "decreto ejecutivo", "gobierno nacional"],
-    "Ministro": ["john reimberg","ministro del interior", "reimberg"],
+    "Presidente": ["presidente", "noboa", "daniel noboa"],
+    "Presidencia": ["presidencia", "decreto ejecutivo", "gobierno nacional"],
+    "Ministro": ["john reimberg", "ministro del interior", "reimberg"],
     "Ministerio del Interior": ["ministerio del interior"],
-    "Policía Nacional": ["policía nacional", "policía", "policía nacional del ecuador",
-                         "comandante general"],
-    "Ministerio de Defensa Nacional": ["ministerio de defensa nacional",
-                                       "fuerzas armadas", "ejército",
-                                       "comando conjunto"],
-    "SNAI": ["snai", "cárceles", "penitenciaría",
-             "rehabilitación social"],
+    "Policía Nacional": [
+        "policía nacional", "policía", "policía nacional del ecuador",
+        "comandante general",
+    ],
+    "Ministerio de Defensa Nacional": [
+        "ministerio de defensa nacional", "fuerzas armadas", "ejército",
+        "comando conjunto",
+    ],
+    "SNAI": ["snai", "cárceles", "penitenciaría", "rehabilitación social"],
     "ECU 911": ["ecu 911", "ecu911"],
 }
 
@@ -128,27 +132,27 @@ NUMEROS_EN_LETRAS = [
 ]
 
 # ═══════════════════════════════════════════════════════════
-# PRE-FILTRO DE LECTURA — Columna de prioridad en hoja origen
+# PRE-FILTRO DE LECTURA — DESACTIVADO
 # ═══════════════════════════════════════════════════════════
-# Nombre de la columna en la hoja Captura que contiene la
-# prioridad asignada por el monitor.  Si la columna cambia de
-# nombre en Sheets, basta actualizar aquí (los valores ALTA,
-# MEDIA, BAJA se mantienen).
+# La columna "prioridad" que viene de Captura proviene de un proceso
+# externo poco fiable. Por decisión de Gaby (03/12/2026) se eliminó el
+# pre-filtro: el LLM ahora evalúa TODAS las noticias de Captura. Solo
+# las que terminen con prioridad_1 ∈ {ALTA, MEDIA} se escribirán en
+# Validacion (filtro post-clasificación en clasificador.py).
 COL_PRIORIDAD_ORIGEN = "prioridad"
-
-# Prioridades que el clasificador debe procesar.
-# Noticias cuya prioridad de origen NO esté en esta lista
-# se descartan ANTES de la clasificación (ahorra llamadas LLM).
-PRIORIDADES_PERMITIDAS = ["ALTA", "MEDIA"]
+PRIORIDADES_PERMITIDAS = []   # lista vacía = sin pre-filtro, procesa todo
 
 # ═══════════════════════════════════════════════════════════
 # PRIORIZACIÓN (cálculo interno del clasificador)
 # ═══════════════════════════════════════════════════════════
-# "prioridad" (col F) — usada por _calcular_prioridad() para el campo
-# de prioridad general. Sigue contemplando Policía Nacional como ente
-# que eleva a ALTA, porque es la prioridad "contextual" general.
+# "prioridad" (col F) — campo heredado; se copia desde Captura y no se
+# recalcula. Esta lista se mantiene por compatibilidad del fallback
+# _calcular_prioridad(), aunque ese valor ya no es el que decide la
+# escritura final.
 ENTES_PRIORIZACION_ALTA = [
+    "Presidente",
     "Presidencia",
+    "Ministro",
     "Ministerio del Interior",
     "Policía Nacional",
 ]
@@ -157,12 +161,15 @@ PALABRAS_ENTES_ALTA = []
 for _e in ENTES_PRIORIZACION_ALTA:
     PALABRAS_ENTES_ALTA.extend(ENTES[_e])
 
-# "prioridad_1" (col BD) — entes que elevan a ALTA. Son únicamente la
-# Presidencia (Presidente / Noboa) y el Ministerio del Interior (Ministro
-# / Reimberg). Si la noticia menciona cualquiera de estos DOS + cifras
-# numéricas del tema, se categoriza ALTA.
+# "prioridad_1" (col BD) — entes cuya mención eleva a ALTA. Son los
+# CUATRO del gobierno central: Presidente (persona), Presidencia
+# (institución), Ministro (persona del Interior), Ministerio del
+# Interior (institución).  Si la noticia menciona cualquiera de estos
+# + cifras numéricas del tema, se categoriza ALTA.
 ENTES_ELEVAN_PRIORIDAD_1 = [
+    "Presidente",
     "Presidencia",
+    "Ministro",
     "Ministerio del Interior",
 ]
 
@@ -171,8 +178,8 @@ for _e in ENTES_ELEVAN_PRIORIDAD_1:
     PALABRAS_ENTES_ELEVAN_P1.extend(ENTES[_e])
 
 # Entes que elevan solo a MEDIA (Policía Nacional + resto) — útiles para
-# contrastar valores con BD pero de menor nivel jerárquico que Presidencia
-# o Ministerio del Interior.
+# contrastar valores con BD pero de menor nivel jerárquico que el
+# gobierno central.
 ENTES_ELEVAN_MEDIA = [
     "Policía Nacional",
     "Ministerio de Defensa Nacional",
@@ -324,25 +331,35 @@ INSTRUCCIONES CRÍTICAS PARA EXTRAER VALORES NUMÉRICOS (léelas con atención):
 - "tipo_valor" debe ser: "absoluto" (cantidad), "porcentaje" (%), "tasa" (por 100mil hab),
   o "comparativo" (aumento/disminución respecto a otro periodo).
 
+ENTES INSTITUCIONALES (lista exacta — usar estos nombres en "entes_mencionados"):
+  - "Presidente"               (menciones: presidente, Noboa, Daniel Noboa)
+  - "Presidencia"              (menciones: Presidencia, decreto ejecutivo, gobierno nacional)
+  - "Ministro"                 (menciones: ministro del Interior, John Reimberg, Reimberg)
+  - "Ministerio del Interior"  (menciones literales de la institución)
+  - "Policía Nacional"         (menciones: Policía Nacional, Policía Nacional del Ecuador,
+                               Policía, comandante general)
+  - "Ministerio de Defensa Nacional" (fuerzas armadas, ejército, comando conjunto)
+  - "SNAI"                     (SNAI, cárceles, penitenciaría, rehabilitación social)
+  - "ECU 911"                  (ECU 911, ECU911)
+
 CLASIFICACIÓN DE PRIORIDAD_1 (distinta de la columna "prioridad" que viene de Captura).
 Devuelve UNO de estos tres valores: "ALTA", "MEDIA", o "" (cadena vacía).
 
 Requisito MÍNIMO para asignar categoría (ALTA o MEDIA):
   (1) La noticia debe contener CIFRAS numéricas del tema (en dígitos o en letras:
       "tres muertos", "una tonelada", "40%" valen por igual).
-  (2) La noticia debe mencionar AL MENOS UN ENTE institucional.
+  (2) La noticia debe mencionar AL MENOS UN ENTE institucional de los listados arriba.
 Si falta cualquiera de los dos requisitos → prioridad_1 = "" (cadena vacía). La
 noticia no se puede contrastar contra bases de datos y queda pendiente de revisión.
 
 Si se cumplen los dos requisitos:
-- "ALTA" — la noticia menciona a la PRESIDENCIA (presidente, Noboa, decreto ejecutivo,
-  gobierno nacional) o al MINISTERIO DEL INTERIOR (ministro del Interior, Reimberg),
-  ya sea como actor, fuente, o simple mención. Basta con que aparezcan citados en
-  cualquier parte del texto. Si la noticia menciona AMBOS (Presidente Y Ministro) junto
-  con otros entes (ej. Policía), SIGUE siendo ALTA — el de más alto rango prevalece.
+- "ALTA" — la noticia menciona a cualquiera de estos CUATRO entes:
+  "Presidente", "Presidencia", "Ministro" o "Ministerio del Interior" (como actor,
+  fuente, o simple cita en cualquier parte del texto). Si menciona a varios entes
+  (ej. Presidente + Policía), SIGUE siendo ALTA — el de más alto rango prevalece.
 - "MEDIA" — la noticia menciona ÚNICAMENTE a la Policía Nacional, al Ministerio de
-  Defensa Nacional, al SNAI o al ECU 911 (uno o varios de estos), pero NO menciona a
-  Presidencia ni al Ministerio del Interior.
+  Defensa Nacional, al SNAI o al ECU 911 (uno o varios de estos), pero NO menciona
+  a Presidente, Presidencia, Ministro ni Ministerio del Interior.
 
 NO uses "BAJA" — esa categoría se eliminó.
 
@@ -373,7 +390,8 @@ REGLAS de "valor":
 - Convierte palabras a números: "tres" → 3, "una" → 1, "medio centenar" → 50.
 - Si el texto implica un solo evento/persona sin cifra (ej. "fue asesinado"), valor = 1.
 - Solo deja valor = null si la temática aparece en contexto general sin evento concreto.
-En "entes_mencionados" lista SOLO nombres de instituciones que aparecen explícitamente."""
+En "entes_mencionados" lista SOLO nombres de instituciones que aparecen explícitamente,
+usando los nombres EXACTOS de la lista de ENTES INSTITUCIONALES de arriba."""
 
 
 PROMPT_DUPLICADOS = """Eres un analista del Ministerio del Interior de Ecuador.
