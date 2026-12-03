@@ -27,9 +27,9 @@ TEMAS = [
 # ENTES GUBERNAMENTALES
 # ═══════════════════════════════════════════════════════════
 ENTES = {
-    "Presidencia": ["presidencia", "presidente", "noboa", "daniel noboa",
+    "Presidencia": ["presidencia", "presidente", "noboa",
                     "decreto ejecutivo", "gobierno nacional"],
-    "Ministerio del Interior": ["ministerio del interior", "john reimberg",
+    "Ministerio del Interior": ["ministerio del interior",
                                 "ministro del interior", "reimberg"],
     "Policía Nacional": ["policía nacional", "policía",
                          "comandante general"],
@@ -123,6 +123,19 @@ PALABRAS_ENTES_ALTA = []
 for _e in ENTES_PRIORIZACION_ALTA:
     PALABRAS_ENTES_ALTA.extend(ENTES[_e])
 
+# Entes cuya SOLA MENCIÓN en la noticia (aunque no sean actores
+# directos ni la fuente de la declaración) eleva prioridad_1 a ALTA.
+# Se excluye Policía Nacional porque es demasiado recurrente y haría
+# el filtro ineficiente.
+ENTES_MENCION_ALTA = [
+    "Presidencia",
+    "Ministerio del Interior",
+]
+
+PALABRAS_ENTES_MENCION_ALTA = []
+for _e in ENTES_MENCION_ALTA:
+    PALABRAS_ENTES_MENCION_ALTA.extend(ENTES[_e])
+
 PATRONES_VALORES_COMPARATIVOS = [
     r'\d+\s*(%|por\s*ciento)',
     r'\d+\s*(casos?|muertos?|detenidos?|personas?|víctimas?|toneladas?|kilos?'
@@ -173,12 +186,31 @@ COLS_DUPLICADOS = [
 ]
 
 COLS_VALIDACION = [
-    "nombre_revisor", "aprobacion_tematica", "tematica_corregida_humana",
+    "nombre_revisor",
+    "aprobacion_tematica",
+    "otra_aprobacion_tematica",            # NUEVA — segunda aprobación/revisión
+    "otra_tematica_corregida_humana",      # NUEVA — segunda corrección temática
+    "tematica_corregida_humana",
     "valor_real_bd_mdi", "fuente_dato_bd", "fecha_consulta_bd",
     "resultado_contraste", "observacion_evaluador", "fecha_validacion",
 ]
 
 COLS_ESTATUS = ["estatus_notificacion"]
+
+# ═══════════════════════════════════════════════════════════
+# OPCIONES DE DROPDOWNS (listas de opción única en Sheets)
+# ═══════════════════════════════════════════════════════════
+OPCIONES_NOMBRE_REVISOR = [
+    "ger", "naty", "fer", "xavy", "pau", "edi", "jaim",
+]
+
+OPCIONES_ESTATUS_NOTIFICACION = [
+    "Pendiente",
+    "Notificada",
+    "No requiere notificación",
+    "En seguimiento",
+    "Archivada",
+]
 
 TODAS_COLUMNAS = (
     COLS_DATOS + COLS_LOTE + COLS_CLASIFICACION + COLS_VERIFICACION_HUMANA
@@ -236,9 +268,18 @@ INSTRUCCIONES IMPORTANTES PARA EXTRAER VALORES NUMÉRICOS:
   o "comparativo" (aumento/disminución respecto a otro periodo).
 
 CLASIFICACIÓN DE PRIORIDAD_1 (distinta de la columna "prioridad" que viene de Captura):
-- "ALTA": la noticia tiene al menos una temática de seguridad Y además menciona explícitamente
-  alguno de estos entes: Presidencia, Ministerio del Interior, Policía Nacional, Ministerio de
-  Defensa Nacional, SNAI, ECU 911 u otras instituciones gubernamentales de seguridad.
+- "ALTA" — se cumple CUALQUIERA de estos dos criterios:
+  (a) La noticia tiene al menos una temática de seguridad Y menciona explícitamente a alguno de
+      estos entes como ACTOR, FUENTE o PROTAGONISTA: Presidencia, Ministerio del Interior,
+      Policía Nacional, Ministerio de Defensa Nacional, SNAI, ECU 911 u otra institución
+      gubernamental de seguridad.
+  (b) La noticia tiene al menos una temática de seguridad Y simplemente MENCIONA a la
+      "Presidencia" (presidente, Noboa, decreto ejecutivo, gobierno nacional) o al
+      "Ministerio del Interior" (ministro del Interior, Reimberg), aunque NO sean ellos quienes
+      declararon ni sean la fuente del dato — basta con que aparezcan citados, como fuente de
+      estadísticas, como referencia o en cualquier parte del texto. IMPORTANTE: Si la noticia
+      menciona a la Policía Nacional como única institución, NO aplica esta regla (b) — aplicaría
+      solo la regla (a).
 - "MEDIA": la noticia tiene al menos una temática de seguridad Y además contiene valores
   comparativos (al menos dos cifras numéricas con temporalidad que permitan contrastar, como
   "aumentó de 10 a 15", "en 2024 fueron 50 vs 70 en 2025", "bajó un 20%", o cualquier

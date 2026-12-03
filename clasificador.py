@@ -44,6 +44,7 @@ from config import (
     MAX_REINTENTOS_GROQ,
     MAX_TEXTO_LLM,
     PALABRAS_ENTES_ALTA,
+    PALABRAS_ENTES_MENCION_ALTA,
     PATRON_CIFRAS,
     PATRONES_TEMAS,
     PATRONES_VALORES_COMPARATIVOS,
@@ -212,7 +213,11 @@ def filtrar_por_prioridad_origen(
 
 def clasificar_regex(noticia: dict) -> dict:
     """Clasifica una noticia usando patrones regex (sin LLM)."""
-    texto = f"{noticia.get('titulo', '')} {noticia.get('noticia_completa', '')}"
+    texto = (
+        f"{noticia.get('titulo', '')} "
+        f"{noticia.get('noticia_completa', '')} "
+        f"{noticia.get('texto_publicacion', '')}"
+    )
     texto_lower = texto.lower()
 
     # Detectar temas
@@ -261,8 +266,9 @@ def clasificar_regex(noticia: dict) -> dict:
     )
 
     # prioridad_1: tema+ente=ALTA, tema+cifras_comparativas=MEDIA, resto=BAJA
+    # (incluye regla (b): tema + mención de Presidencia/Ministerio del Interior)
     prioridad_1 = _calcular_prioridad_1(
-        tematica_principal, entes_detectados, tiene_cifras
+        tematica_principal, entes_detectados, tiene_cifras, texto_lower
     )
 
     return {
@@ -464,7 +470,9 @@ def clasificar_noticia(noticia: dict, api_key: str,
     cifras = bool(datos.get("tiene_cifras_comparativas", False))
 
     texto_completo = (
-        f"{noticia.get('titulo', '')} {noticia.get('noticia_completa', '')}"
+        f"{noticia.get('titulo', '')} "
+        f"{noticia.get('noticia_completa', '')} "
+        f"{noticia.get('texto_publicacion', '')}"
     ).lower()
 
     prioridad = _calcular_prioridad(tema_p, entes, cifras, texto_completo)
@@ -474,7 +482,16 @@ def clasificar_noticia(noticia: dict, api_key: str,
     if prioridad_1_llm in ("ALTA", "MEDIA", "BAJA"):
         prioridad_1 = prioridad_1_llm
     else:
-        prioridad_1 = _calcular_prioridad_1(tema_p, entes, cifras)
+        prioridad_1 = _calcular_prioridad_1(
+            tema_p, entes, cifras, texto_completo,
+        )
+
+    # Red de seguridad: si el LLM devolvió MEDIA o BAJA pero el texto menciona
+    # a Presidencia o Ministerio del Interior, upgrade a ALTA (regla b).
+    # Esto compensa cuando el LLM no capta menciones como cita/fuente.
+    if prioridad_1 != "ALTA" and tema_p in TEMAS and tema_p != "otros_delitos":
+        if any(p in texto_completo for p in PALABRAS_ENTES_MENCION_ALTA):
+            prioridad_1 = "ALTA"
 
     return {
         "tematica_principal": tema_p,
@@ -524,19 +541,30 @@ def _calcular_prioridad_1(
     tema: str,
     entes: list[str],
     cifras_comparativas: bool,
+    texto_lower: str = "",
 ) -> str:
     """Calcula prioridad_1 (independiente de la prioridad copiada de Captura).
 
-    - ALTA: la noticia tiene al menos una temática de seguridad Y menciona
-            algún ente gubernamental de seguridad.
-    - MEDIA: la noticia tiene al menos una temática de seguridad Y contiene
-             valores comparativos (cifras contrastables con datos MDI).
-    - BAJA: todo lo demás.
+    Reglas:
+    - ALTA (a): tema de seguridad + al menos un ente gubernamental mencionado
+                por el LLM (actor, fuente o protagonista).
+    - ALTA (b): tema de seguridad + mención de Presidencia o Ministerio del
+                Interior en el texto (aunque no sean actores, basta la cita).
+                Se excluye Policía Nacional (demasiado recurrente).
+    - MEDIA:    tema de seguridad + cifras comparativas (contrastables con MDI).
+    - BAJA:     todo lo demás.
     """
     es_tema_real = tema in TEMAS and tema != "otros_delitos"
 
+    # ALTA regla (a) — ente mencionado por el LLM
     if es_tema_real and entes:
         return "ALTA"
+
+    # ALTA regla (b) — red de seguridad: escaneo de texto buscando Presidencia o
+    # Ministerio del Interior (incluso solo como cita o referencia).
+    if es_tema_real and texto_lower:
+        if any(p in texto_lower for p in PALABRAS_ENTES_MENCION_ALTA):
+            return "ALTA"
 
     if es_tema_real and cifras_comparativas:
         return "MEDIA"
