@@ -436,7 +436,7 @@ Si NO hay noticias duplicadas, responde: {{"grupos": []}}"""
 # LÍMITES
 # ═══════════════════════════════════════════════════════════
 MAX_TEXTO_LLM = 8000
-PAUSA_ENTRE_LLM = 5         # segundos entre llamadas a LLM (más margen para 503)
+PAUSA_ENTRE_LLM = 3         # segundos entre llamadas a LLM (más margen para 503)
 MAX_REINTENTOS = 3           # más reintentos para manejar 503 temporales de Gemini
 MAX_REINTENTOS_GROQ = 2      # GPT-OSS-120B es modelo grande, darle margen
 MAX_REGISTROS_POR_ENVIO = 25  # filas por POST al Web App
