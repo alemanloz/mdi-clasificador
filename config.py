@@ -259,6 +259,14 @@ OPCIONES_NOMBRE_REVISOR = [
     "ger", "naty", "fer", "xavy", "pau", "edi", "jaim",
 ]
 
+# Revisores ACTIVOS — subconjunto de OPCIONES_NOMBRE_REVISOR que
+# recibirá asignación automática al armar las filas de Validación.
+# El clasificador reparte las noticias entre ellos de forma aleatoria
+# y equilibrada (diferencia máxima: 1 noticia entre el más y el menos
+# cargado). Para añadir o quitar revisores, basta con editar esta lista
+# (no hace falta tocar clasificador.py).
+REVISORES_ACTIVOS = ["naty", "fer", "edi"]
+
 OPCIONES_ESTATUS_NOTIFICACION = [
     "Pendiente",
     "Notificada",
