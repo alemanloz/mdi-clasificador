@@ -56,9 +56,11 @@ from config import (
     PRIORIDADES_PERMITIDAS,
     PROMPT_CLASIFICACION,
     PROMPT_DUPLICADOS,
+    REVISORES_ACTIVOS,
     TEMAS,
     TODAS_COLUMNAS,
 )
+import random
 
 
 # ═══════════════════════════════════════════════════════════
@@ -844,12 +846,57 @@ def obtener_siguiente_lote(webapp_url: str,
 
 
 # ═══════════════════════════════════════════════════════════
+# ASIGNACIÓN AUTOMÁTICA DE REVISORES (round-robin aleatorizado)
+# ═══════════════════════════════════════════════════════════
+
+def asignar_revisores(n: int, revisores: list[str]) -> list[str]:
+    """Reparte N noticias entre los revisores de forma aleatoria y
+    equilibrada (diferencia máxima: 1 noticia entre el más y el menos
+    cargado).
+
+    Estrategia:
+      1. Calcula cuántas noticias le tocan a cada revisor:
+         base = N // K  (parte entera)
+         resto = N % K  (reciben 1 más)
+      2. Arma una lista plana con cada revisor repetido ese # de veces.
+      3. Baraja la lista para que el orden dentro del lote sea aleatorio.
+
+    Ejemplo con N=10 y revisores=["naty","fer","edi"]:
+      naty=4, fer=3, edi=3  →  luego barajado.
+
+    Returns:
+        Lista de longitud N con el nombre de revisor asignado a cada
+        noticia (en el mismo orden que la lista de noticias).
+    """
+    if not revisores or n <= 0:
+        return [""] * n
+
+    k = len(revisores)
+    base = n // k
+    resto = n % k
+
+    asignaciones: list[str] = []
+    for i, rev in enumerate(revisores):
+        cantidad = base + (1 if i < resto else 0)
+        asignaciones.extend([rev] * cantidad)
+
+    random.shuffle(asignaciones)
+    return asignaciones
+
+
+# ═══════════════════════════════════════════════════════════
 # ARMADO DE FILAS DE SALIDA
 # ═══════════════════════════════════════════════════════════
 
 def armar_fila(noticia: dict, clasif: dict, dup_info: dict | None,
-               lote_str: str = "") -> dict:
-    """Arma una fila con todas las columnas para escribir en Sheets."""
+               lote_str: str = "", nombre_revisor: str = "") -> dict:
+    """Arma una fila con todas las columnas para escribir en Sheets.
+
+    Args:
+        nombre_revisor: Revisor asignado (naty/fer/edi). Si viene vacío,
+            la celda nombre_revisor queda en blanco para que el validador
+            la llene manualmente.
+    """
     ahora = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
 
     fila = {}
@@ -910,9 +957,13 @@ def armar_fila(noticia: dict, clasif: dict, dup_info: dict | None,
         fila["es_noticia_principal"] = ""
         fila["duplicado_de_id"] = ""
 
-    # === Sección VALIDACIÓN HUMANA (vacía) ===
+    # === Sección VALIDACIÓN HUMANA (vacía, salvo nombre_revisor) ===
     for col in COLS_VALIDACION:
         fila[col] = ""
+    # El revisor se asigna automáticamente (round-robin aleatorizado).
+    # Si nombre_revisor viene vacío, el validador lo llenará a mano.
+    if nombre_revisor:
+        fila["nombre_revisor"] = nombre_revisor
 
     # === Sección ESTATUS (vacía) ===
     for col in COLS_ESTATUS:
@@ -1153,12 +1204,23 @@ def main():
     if not args.sin_duplicados and not args.solo_regex and len(noticias) >= 2:
         duplicados_map = detectar_duplicados(noticias, api_key, groq_api_key)
 
+    # ── Asignar revisores (round-robin aleatorizado) ──
+    revisores_asignados = asignar_revisores(len(noticias), REVISORES_ACTIVOS)
+    # Conteo para el log
+    conteo_rev = {}
+    for r in revisores_asignados:
+        conteo_rev[r] = conteo_rev.get(r, 0) + 1
+    print(f"\n👥 Revisores asignados automáticamente:")
+    for r in REVISORES_ACTIVOS:
+        print(f"   {r}: {conteo_rev.get(r, 0)} noticia(s)")
+
     # ── Armar filas ──
     print(f"\n📝 Armando {len(noticias)} filas para Sheets …")
     filas = []
-    for noticia, clasif in zip(noticias, clasificaciones):
+    for i, (noticia, clasif) in enumerate(zip(noticias, clasificaciones)):
         dup_info = duplicados_map.get(noticia["id_publicacion"])
-        fila = armar_fila(noticia, clasif, dup_info, lote_str)
+        revisor = revisores_asignados[i]
+        fila = armar_fila(noticia, clasif, dup_info, lote_str, revisor)
         filas.append(fila)
 
     # ── Escribir a Sheets ──
