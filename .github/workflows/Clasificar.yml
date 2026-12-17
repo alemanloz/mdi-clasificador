@@ -46,7 +46,10 @@ on:
 jobs:
   clasificar:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 90 min: con paralelización 2 workers + rate limit 13 RPM se procesan
+    # ~500 noticias en ~40 min; dejamos margen para duplicados y escritura.
+    # (GitHub Actions free: hasta 2000 min/mes en repos privados.)
+    timeout-minutes: 90
 
     steps:
       - name: Checkout código
