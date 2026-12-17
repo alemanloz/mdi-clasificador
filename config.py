@@ -272,7 +272,6 @@ OPCIONES_ESTATUS_NOTIFICACION = [
     "Notificada",
     "No requiere notificación",
     "En seguimiento",
-    "Archivada",
 ]
 
 TODAS_COLUMNAS = (
