@@ -16,10 +16,13 @@ Uso (GitHub Actions o local):
 import argparse
 import json
 import os
+import random
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from threading import Lock
 
 import requests
 
@@ -45,6 +48,7 @@ from config import (
     MAX_REINTENTOS,
     MAX_REINTENTOS_GROQ,
     MAX_TEXTO_LLM,
+    MAX_WORKERS_PARALELOS,
     PALABRAS_ENTES_ALTA,
     PALABRAS_ENTES_ELEVAN_P1,
     PALABRAS_ENTES_ELEVAN_MEDIA,
@@ -56,11 +60,50 @@ from config import (
     PRIORIDADES_PERMITIDAS,
     PROMPT_CLASIFICACION,
     PROMPT_DUPLICADOS,
+    RATE_LIMIT_RPM,
     REVISORES_ACTIVOS,
     TEMAS,
     TODAS_COLUMNAS,
 )
-import random
+
+
+# ═══════════════════════════════════════════════════════════
+# RATE LIMITER GLOBAL (thread-safe, ventana deslizante de 60s)
+# ═══════════════════════════════════════════════════════════
+
+class RateLimiter:
+    """Limita el número de operaciones por minuto de forma thread-safe.
+
+    Usa una ventana deslizante: mantiene los timestamps de las últimas
+    llamadas y, si ya se alcanzó el límite para los últimos 60 segundos,
+    bloquea al worker hasta que la llamada más vieja "salga" de la ventana.
+
+    Pensado para ser compartido entre varios hilos de ThreadPoolExecutor,
+    de modo que el rate limit se respete globalmente aunque haya N workers
+    haciendo llamadas simultáneas.
+    """
+
+    def __init__(self, rpm: int):
+        self.rpm = max(1, rpm)
+        self._timestamps: list[float] = []
+        self._lock = Lock()
+
+    def wait_for_slot(self) -> None:
+        """Bloquea hasta que haya cupo para una nueva llamada."""
+        while True:
+            with self._lock:
+                now = time.time()
+                # Descartar timestamps > 60s
+                self._timestamps = [t for t in self._timestamps
+                                    if now - t < 60.0]
+                if len(self._timestamps) < self.rpm:
+                    self._timestamps.append(now)
+                    return
+                # Calcular cuánto hay que esperar para el próximo slot
+                oldest = self._timestamps[0]
+                espera = 60.0 - (now - oldest) + 0.05
+            # Esperar fuera del lock para no bloquear a otros workers
+            time.sleep(max(0.05, espera))
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1127,26 +1170,82 @@ def main():
         noticias = noticias[: args.limite]
         print(f"   (limitado a {args.limite})")
 
-    # ── Clasificación ──
-    print("\n🏷️  Clasificando noticias …")
-    clasificaciones = []
-    for i, noticia in enumerate(noticias, 1):
-        titulo_corto = (noticia.get("titulo") or "?")[:70]
-        print(f"   [{i}/{len(noticias)}] {titulo_corto}")
+    # ── Clasificación (paralela con rate limiter global) ──
+    clasificaciones: list[dict | None] = [None] * len(noticias)
 
-        if args.solo_regex:
+    if args.solo_regex:
+        # Regex puro: sin LLM, sin rate limit, puede ir secuencial (muy rápido)
+        print(f"\n🏷️  Clasificando {len(noticias)} noticias (modo regex) …")
+        for i, noticia in enumerate(noticias, 1):
+            titulo_corto = (noticia.get("titulo") or "?")[:70]
+            print(f"   [{i}/{len(noticias)}] {titulo_corto}")
             clasif = clasificar_regex(noticia)
-        else:
-            clasif = clasificar_noticia(noticia, api_key, groq_api_key)
-            time.sleep(PAUSA_ENTRE_LLM)
+            clasificaciones[i - 1] = clasif
+            prior_origen = noticia.get("prioridad_origen", "?")
+            print(
+                f"           → {clasif['tematica_principal']} "
+                f"| p_origen: {prior_origen} | p1: {clasif.get('prioridad_1', '?')} "
+                f"| {clasif['confianza_clasificacion']}"
+            )
+    else:
+        # LLM: paralelizar con workers + rate limiter global compartido
+        workers = max(1, min(MAX_WORKERS_PARALELOS, len(noticias)))
+        rate_limiter = RateLimiter(RATE_LIMIT_RPM)
+        tiempo_inicio = time.time()
+        tiempo_estimado_min = len(noticias) / RATE_LIMIT_RPM
+        print(f"\n🏷️  Clasificando {len(noticias)} noticias en PARALELO …")
+        print(f"   ⚙️  Workers concurrentes: {workers}")
+        print(f"   ⚙️  Rate limit global: {RATE_LIMIT_RPM} req/min")
+        print(f"   ⏱️  Tiempo estimado: ~{tiempo_estimado_min:.1f} min")
 
-        clasificaciones.append(clasif)
-        prior_origen = noticia.get("prioridad_origen", "?")
-        print(
-            f"           → {clasif['tematica_principal']} "
-            f"| p_origen: {prior_origen} | p1: {clasif.get('prioridad_1', '?')} "
-            f"| {clasif['confianza_clasificacion']}"
-        )
+        contador_lock = Lock()
+        procesadas = {"n": 0}
+
+        def _procesar_una(idx: int, noticia: dict) -> tuple[int, dict]:
+            """Worker: espera cupo del rate limiter, llama al LLM, retorna."""
+            rate_limiter.wait_for_slot()
+            clasif = clasificar_noticia(noticia, api_key, groq_api_key)
+            with contador_lock:
+                procesadas["n"] += 1
+                n = procesadas["n"]
+            titulo_corto = (noticia.get("titulo") or "?")[:70]
+            prior_origen = noticia.get("prioridad_origen", "?")
+            # Imprimir dentro del lock para que el log no se interleave feo
+            with contador_lock:
+                print(f"   [{n}/{len(noticias)}] {titulo_corto}")
+                print(
+                    f"           → {clasif['tematica_principal']} "
+                    f"| p_origen: {prior_origen} "
+                    f"| p1: {clasif.get('prioridad_1', '?')} "
+                    f"| {clasif['confianza_clasificacion']}"
+                )
+            return idx, clasif
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(_procesar_una, i, n): i
+                for i, n in enumerate(noticias)
+            }
+            for future in as_completed(futures):
+                try:
+                    idx, clasif = future.result()
+                    clasificaciones[idx] = clasif
+                except Exception as e:
+                    idx = futures[future]
+                    print(f"   ❌ Error procesando noticia {idx + 1}: {e}")
+                    # Fallback a regex para esta noticia
+                    clasificaciones[idx] = clasificar_regex(noticias[idx])
+
+        tiempo_real_min = (time.time() - tiempo_inicio) / 60.0
+        print(f"\n   ✅ Clasificación paralela terminada en "
+              f"{tiempo_real_min:.1f} min "
+              f"(estimado {tiempo_estimado_min:.1f} min)")
+
+    # Validación defensiva: ninguna debe quedar en None
+    for i, c in enumerate(clasificaciones):
+        if c is None:
+            print(f"   ⚠️  Noticia {i + 1} no se clasificó, usando regex")
+            clasificaciones[i] = clasificar_regex(noticias[i])
 
     # Nota: el filtro de prioridad BAJA se realiza ANTES de la
     # clasificación (pre-filtro por prioridad de origen de Captura).
