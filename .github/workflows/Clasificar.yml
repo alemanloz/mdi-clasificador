@@ -46,10 +46,9 @@ on:
 jobs:
   clasificar:
     runs-on: ubuntu-latest
-    # 90 min: con paralelización 2 workers + rate limit 13 RPM se procesan
-    # ~500 noticias en ~40 min; dejamos margen para duplicados y escritura.
-    # (GitHub Actions free: hasta 2000 min/mes en repos privados.)
-    timeout-minutes: 90
+    # 60 min: con Groq como primario (25 RPM efectivo) y 2 workers se
+    # procesan ~500 noticias en ~20 min. Margen para duplicados y escritura.
+    timeout-minutes: 60
 
     steps:
       - name: Checkout código
