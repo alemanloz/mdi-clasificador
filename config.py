@@ -435,23 +435,43 @@ Si NO hay noticias duplicadas, responde: {{"grupos": []}}"""
 # LÍMITES
 # ═══════════════════════════════════════════════════════════
 MAX_TEXTO_LLM = 8000
-PAUSA_ENTRE_LLM = 3         # segundos entre llamadas a LLM (legacy — ya casi no se usa
-                            # con el rate limiter global; se conserva como respaldo)
-MAX_REINTENTOS = 3           # más reintentos para manejar 503 temporales de Gemini
-MAX_REINTENTOS_GROQ = 2      # GPT-OSS-120B es modelo grande, darle margen
+PAUSA_ENTRE_LLM = 0          # legacy (ya no se usa — rate limiter global lo maneja)
+
+# Reintentos: 1 máximo (fail-fast). Si un LLM devuelve 503, insistir
+# solo consume cuota y tiempo; mejor pasar al fallback inmediatamente.
+MAX_REINTENTOS = 1           # Gemini: 1 reintento ante 429/503 (antes 3)
+MAX_REINTENTOS_GROQ = 1      # Groq: 1 reintento (antes 2)
+
+# Espera inicial ante 429/503 (segundos) — corta para no bloquear workers.
+PAUSA_REINTENTO_BASE = 3     # antes era 4s con backoff hasta 32s
+
 MAX_REGISTROS_POR_ENVIO = 25  # filas por POST al Web App
 
 # ═══════════════════════════════════════════════════════════
-# PARALELIZACIÓN (nuevo — para procesar 500+ noticias en <40 min)
+# PARALELIZACIÓN + RATE LIMITING POR API
 # ═══════════════════════════════════════════════════════════
-# Número de hilos concurrentes que clasifican noticias en paralelo.
-# 2 workers es el sweet spot: dobla el throughput sin saturar las APIs.
-# Si hay muchos 429 o 503, bajar a 1. Si los LLMs responden rápido y
-# aguantan, subir a 3 (OJO: puede saturar el rate limit de Gemini).
+# Workers paralelos. 2 es el sweet spot cuando los LLMs están sanos.
+# Si observas muchos 503/429, el rate limiter protege sin importar workers.
 MAX_WORKERS_PARALELOS = 2
 
-# Rate limit global (requests por minuto) que comparten todos los workers.
-# Gemini permite 15 RPM en tier gratuito — dejamos 13 como margen de
-# seguridad para evitar bloqueos 429. Groq permite 30 RPM (más generoso).
-# Para 500 noticias: 500 / 13 ≈ 38.5 minutos de clasificación.
-RATE_LIMIT_RPM = 13
+# Rate limiter POR API (cada llamada HTTP consume un slot).  Antes había
+# un solo limiter que solo contaba 1 vez por noticia, pero adentro había
+# hasta 7 reintentos no-contados que saturaban Gemini. Ahora cada HTTP
+# cuenta, respetando los límites reales.
+GEMINI_RPM = 13      # Gemini free tier: 15 RPM — dejamos margen
+GROQ_RPM = 25        # Groq free tier: 30 RPM — dejamos margen
+
+# ═══════════════════════════════════════════════════════════
+# ESTRATEGIA DE LLM (primario → fallback)
+# ═══════════════════════════════════════════════════════════
+# "groq" recomendado — el 17/12/2026 Gemini estuvo devolviendo 503
+# constantemente mientras Groq funcionaba bien.  Groq permite el doble
+# de RPM (30 vs 15), tiene 120B parámetros y endpoint compatible OpenAI.
+# Cambiar a "gemini" si Groq está caído o su cuota diaria (1000 req) se
+# agota antes que la de Gemini (1500 req).
+LLM_PRINCIPAL = "groq"        # "groq" o "gemini"
+
+# Circuit breaker: si el LLM principal falla N veces seguidas, saltárselo
+# durante cooldown_s segundos (todas las noticias van directo al fallback).
+CIRCUIT_BREAKER_FAILS = 5
+CIRCUIT_BREAKER_COOLDOWN_S = 120
