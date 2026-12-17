@@ -435,7 +435,23 @@ Si NO hay noticias duplicadas, responde: {{"grupos": []}}"""
 # LÍMITES
 # ═══════════════════════════════════════════════════════════
 MAX_TEXTO_LLM = 8000
-PAUSA_ENTRE_LLM = 3         # segundos entre llamadas a LLM (más margen para 503)
+PAUSA_ENTRE_LLM = 3         # segundos entre llamadas a LLM (legacy — ya casi no se usa
+                            # con el rate limiter global; se conserva como respaldo)
 MAX_REINTENTOS = 3           # más reintentos para manejar 503 temporales de Gemini
 MAX_REINTENTOS_GROQ = 2      # GPT-OSS-120B es modelo grande, darle margen
 MAX_REGISTROS_POR_ENVIO = 25  # filas por POST al Web App
+
+# ═══════════════════════════════════════════════════════════
+# PARALELIZACIÓN (nuevo — para procesar 500+ noticias en <40 min)
+# ═══════════════════════════════════════════════════════════
+# Número de hilos concurrentes que clasifican noticias en paralelo.
+# 2 workers es el sweet spot: dobla el throughput sin saturar las APIs.
+# Si hay muchos 429 o 503, bajar a 1. Si los LLMs responden rápido y
+# aguantan, subir a 3 (OJO: puede saturar el rate limit de Gemini).
+MAX_WORKERS_PARALELOS = 2
+
+# Rate limit global (requests por minuto) que comparten todos los workers.
+# Gemini permite 15 RPM en tier gratuito — dejamos 13 como margen de
+# seguridad para evitar bloqueos 429. Groq permite 30 RPM (más generoso).
+# Para 500 noticias: 500 / 13 ≈ 38.5 minutos de clasificación.
+RATE_LIMIT_RPM = 13
