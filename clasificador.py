@@ -27,6 +27,8 @@ from threading import Lock
 import requests
 
 from config import (
+    CIRCUIT_BREAKER_COOLDOWN_S,
+    CIRCUIT_BREAKER_FAILS,
     COL_PRIORIDAD_ORIGEN,
     COLS_CLASIFICACION,
     COLS_DATOS,
@@ -42,8 +44,11 @@ from config import (
     ENTES_PRIORIZACION_ALTA,
     GEMINI_API_URL,
     GEMINI_MODEL,
+    GEMINI_RPM,
     GROQ_API_URL,
     GROQ_MODEL,
+    GROQ_RPM,
+    LLM_PRINCIPAL,
     MAX_REGISTROS_POR_ENVIO,
     MAX_REINTENTOS,
     MAX_REINTENTOS_GROQ,
@@ -56,11 +61,10 @@ from config import (
     PATRON_CIFRAS_EN_LETRAS,
     PATRONES_TEMAS,
     PATRONES_VALORES_COMPARATIVOS,
-    PAUSA_ENTRE_LLM,
+    PAUSA_REINTENTO_BASE,
     PRIORIDADES_PERMITIDAS,
     PROMPT_CLASIFICACION,
     PROMPT_DUPLICADOS,
-    RATE_LIMIT_RPM,
     REVISORES_ACTIVOS,
     TEMAS,
     TODAS_COLUMNAS,
@@ -68,42 +72,96 @@ from config import (
 
 
 # ═══════════════════════════════════════════════════════════
-# RATE LIMITER GLOBAL (thread-safe, ventana deslizante de 60s)
+# RATE LIMITER POR API (una instancia global por servicio)
 # ═══════════════════════════════════════════════════════════
 
 class RateLimiter:
-    """Limita el número de operaciones por minuto de forma thread-safe.
+    """Ventana deslizante de 60s, thread-safe.
 
-    Usa una ventana deslizante: mantiene los timestamps de las últimas
-    llamadas y, si ya se alcanzó el límite para los últimos 60 segundos,
-    bloquea al worker hasta que la llamada más vieja "salga" de la ventana.
-
-    Pensado para ser compartido entre varios hilos de ThreadPoolExecutor,
-    de modo que el rate limit se respete globalmente aunque haya N workers
-    haciendo llamadas simultáneas.
+    Cada llamada HTTP a la API consume un slot (incluidos reintentos).
+    Si ya se alcanzó el límite, bloquea hasta que el slot más viejo
+    "salga" de la ventana.  Debe ser una instancia global compartida
+    entre todos los workers que hablen con la misma API.
     """
 
-    def __init__(self, rpm: int):
+    def __init__(self, rpm: int, nombre: str = ""):
         self.rpm = max(1, rpm)
+        self.nombre = nombre
         self._timestamps: list[float] = []
         self._lock = Lock()
 
     def wait_for_slot(self) -> None:
-        """Bloquea hasta que haya cupo para una nueva llamada."""
         while True:
             with self._lock:
                 now = time.time()
-                # Descartar timestamps > 60s
                 self._timestamps = [t for t in self._timestamps
                                     if now - t < 60.0]
                 if len(self._timestamps) < self.rpm:
                     self._timestamps.append(now)
                     return
-                # Calcular cuánto hay que esperar para el próximo slot
                 oldest = self._timestamps[0]
                 espera = 60.0 - (now - oldest) + 0.05
-            # Esperar fuera del lock para no bloquear a otros workers
             time.sleep(max(0.05, espera))
+
+
+# ═══════════════════════════════════════════════════════════
+# CIRCUIT BREAKER (saltarse un LLM caído por N segundos)
+# ═══════════════════════════════════════════════════════════
+
+class CircuitBreaker:
+    """Tras N fallos seguidos, 'abre' el circuito y rechaza llamadas
+    por `cooldown_s` segundos, para no hundirse insistiendo en un
+    servicio caído.  Se 'cierra' automáticamente al pasar el cooldown.
+    """
+
+    def __init__(self, fail_threshold: int, cooldown_s: int, nombre: str):
+        self.fail_threshold = fail_threshold
+        self.cooldown_s = cooldown_s
+        self.nombre = nombre
+        self._fails = 0
+        self._last_fail = 0.0
+        self._open_logged = False
+        self._lock = Lock()
+
+    def record_success(self) -> None:
+        with self._lock:
+            if self._fails > 0 or self._open_logged:
+                print(f"   🔌 {self.nombre} recuperado "
+                      f"(se cierra el circuit breaker)")
+            self._fails = 0
+            self._open_logged = False
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._fails += 1
+            self._last_fail = time.time()
+
+    def is_open(self) -> bool:
+        with self._lock:
+            if self._fails < self.fail_threshold:
+                return False
+            elapsed = time.time() - self._last_fail
+            if elapsed >= self.cooldown_s:
+                # Cooldown expiró — dar otra oportunidad
+                self._fails = 0
+                self._open_logged = False
+                return False
+            if not self._open_logged:
+                print(f"   🔌 {self.nombre} saltado por {self.cooldown_s}s "
+                      f"(circuit breaker abierto tras {self._fails} fallos)")
+                self._open_logged = True
+            return True
+
+
+# Instancias globales (thread-safe, compartidas entre workers)
+gemini_limiter = RateLimiter(GEMINI_RPM, "Gemini")
+groq_limiter = RateLimiter(GROQ_RPM, "Groq")
+gemini_breaker = CircuitBreaker(
+    CIRCUIT_BREAKER_FAILS, CIRCUIT_BREAKER_COOLDOWN_S, "Gemini",
+)
+groq_breaker = CircuitBreaker(
+    CIRCUIT_BREAKER_FAILS, CIRCUIT_BREAKER_COOLDOWN_S, "Groq",
+)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -370,39 +428,54 @@ def clasificar_regex(noticia: dict) -> dict:
 # ═══════════════════════════════════════════════════════════
 
 def llamar_gemini(prompt: str, api_key: str) -> str | None:
-    """Llama a la API de Gemini y devuelve el texto de respuesta."""
+    """Llama a la API de Gemini. Rate-limited y con circuit breaker.
+
+    Retorna None si el circuito está abierto o si todos los reintentos
+    fallan, para que el llamador pruebe el fallback.
+    """
+    if gemini_breaker.is_open():
+        return None
+
     url = GEMINI_API_URL.format(model=GEMINI_MODEL, api_key=api_key)
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.1,
-            "maxOutputTokens": 2048,
-        },
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048},
     }
 
     for intento in range(MAX_REINTENTOS + 1):
+        # Cada HTTP real consume un slot (reintentos incluidos)
+        gemini_limiter.wait_for_slot()
         try:
-            resp = requests.post(url, json=payload, timeout=60)
+            resp = requests.post(url, json=payload, timeout=45)
             if resp.status_code in (429, 503):
-                espera = 2 ** (intento + 2)
-                motivo = "Rate limit" if resp.status_code == 429 else "Servicio no disponible"
-                print(f"   ⏳ {motivo} ({resp.status_code}), esperando {espera}s …")
-                time.sleep(espera)
-                continue
+                motivo = ("rate limit" if resp.status_code == 429
+                          else "no disponible")
+                if intento < MAX_REINTENTOS:
+                    espera = PAUSA_REINTENTO_BASE
+                    print(f"   ⏳ Gemini {motivo} ({resp.status_code}), "
+                          f"reintento en {espera}s …")
+                    time.sleep(espera)
+                    continue
+                # Último intento falló
+                gemini_breaker.record_failure()
+                return None
             resp.raise_for_status()
             data = resp.json()
             candidates = data.get("candidates", [])
             if candidates:
                 parts = candidates[0].get("content", {}).get("parts", [])
                 if parts:
+                    gemini_breaker.record_success()
                     return parts[0].get("text", "")
+            gemini_breaker.record_failure()
             return None
         except requests.RequestException as e:
             if intento < MAX_REINTENTOS:
-                print(f"   ⚠️  Error Gemini (intento {intento + 1}): {e}")
-                time.sleep(2 ** (intento + 1))
+                print(f"   ⚠️  Error Gemini (reintento): {e}")
+                time.sleep(PAUSA_REINTENTO_BASE)
             else:
-                print(f"   ❌ Error Gemini agotado: {e}")
+                print(f"   ❌ Gemini agotado: {e}")
+                gemini_breaker.record_failure()
                 return None
     return None
 
@@ -438,7 +511,14 @@ def parsear_json_gemini(texto: str) -> dict | None:
 # ═══════════════════════════════════════════════════════════
 
 def llamar_groq(prompt: str, api_key: str) -> str | None:
-    """Llama a la API de Groq (formato OpenAI) y devuelve el texto."""
+    """Llama a la API de Groq. Rate-limited y con circuit breaker.
+
+    Retorna None si el circuito está abierto o si todos los reintentos
+    fallan, para que el llamador pruebe el fallback.
+    """
+    if groq_breaker.is_open():
+        return None
+
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -446,14 +526,11 @@ def llamar_groq(prompt: str, api_key: str) -> str | None:
     payload = {
         "model": GROQ_MODEL,
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Eres un analista de seguridad de Ecuador del "
-                    "Ministerio del Interior (MDI). Responde SOLO con "
-                    "JSON válido, sin texto adicional."
-                ),
-            },
+            {"role": "system", "content": (
+                "Eres un analista de seguridad de Ecuador del Ministerio "
+                "del Interior (MDI). Responde SOLO con JSON válido, sin "
+                "texto adicional."
+            )},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.1,
@@ -461,35 +538,49 @@ def llamar_groq(prompt: str, api_key: str) -> str | None:
     }
 
     for intento in range(MAX_REINTENTOS_GROQ + 1):
+        groq_limiter.wait_for_slot()
         try:
             resp = requests.post(
-                GROQ_API_URL, json=payload, headers=headers, timeout=60,
+                GROQ_API_URL, json=payload, headers=headers, timeout=45,
             )
             if resp.status_code in (429, 503):
-                espera = 2 ** (intento + 2)
-                motivo = "rate limit" if resp.status_code == 429 else "servicio no disponible"
-                print(f"   ⏳ Groq {motivo} ({resp.status_code}), esperando {espera}s …")
-                time.sleep(espera)
-                continue
+                motivo = ("rate limit" if resp.status_code == 429
+                          else "no disponible")
+                if intento < MAX_REINTENTOS_GROQ:
+                    espera = PAUSA_REINTENTO_BASE
+                    print(f"   ⏳ Groq {motivo} ({resp.status_code}), "
+                          f"reintento en {espera}s …")
+                    time.sleep(espera)
+                    continue
+                groq_breaker.record_failure()
+                return None
             resp.raise_for_status()
             data = resp.json()
             choices = data.get("choices", [])
             if choices:
+                groq_breaker.record_success()
                 return choices[0].get("message", {}).get("content", "")
+            groq_breaker.record_failure()
             return None
         except requests.RequestException as e:
             if intento < MAX_REINTENTOS_GROQ:
-                print(f"   ⚠️  Error Groq (intento {intento + 1}): {e}")
-                time.sleep(2 ** (intento + 1))
+                print(f"   ⚠️  Error Groq (reintento): {e}")
+                time.sleep(PAUSA_REINTENTO_BASE)
             else:
-                print(f"   ❌ Error Groq agotado: {e}")
+                print(f"   ❌ Groq agotado: {e}")
+                groq_breaker.record_failure()
                 return None
     return None
 
 
 def clasificar_noticia(noticia: dict, api_key: str,
                        groq_api_key: str = "") -> dict:
-    """Clasifica una noticia: Gemini → Groq → regex."""
+    """Clasifica una noticia con el LLM principal, con fallback al otro
+    LLM y luego a regex.  El orden lo fija config.LLM_PRINCIPAL.
+
+    Si LLM_PRINCIPAL = "groq" (default):  Groq → Gemini → regex
+    Si LLM_PRINCIPAL = "gemini":          Gemini → Groq → regex
+    """
     texto = noticia.get("noticia_completa", "")
     if len(texto) > MAX_TEXTO_LLM:
         texto = texto[:MAX_TEXTO_LLM] + " [TRUNCADO]"
@@ -501,24 +592,34 @@ def clasificar_noticia(noticia: dict, api_key: str,
         texto=texto or noticia.get("titulo", ""),
     )
 
-    # ── Intento 1: Gemini ──
-    modelo_usado = GEMINI_MODEL
-    respuesta = llamar_gemini(prompt, api_key)
-    datos = parsear_json_gemini(respuesta)
+    # Decidir orden según LLM_PRINCIPAL
+    if LLM_PRINCIPAL == "groq":
+        primary_name, primary_fn, primary_key = "Groq", llamar_groq, groq_api_key
+        primary_model = GROQ_MODEL
+        backup_name, backup_fn, backup_key = "Gemini", llamar_gemini, api_key
+        backup_model = GEMINI_MODEL
+    else:
+        primary_name, primary_fn, primary_key = "Gemini", llamar_gemini, api_key
+        primary_model = GEMINI_MODEL
+        backup_name, backup_fn, backup_key = "Groq", llamar_groq, groq_api_key
+        backup_model = GROQ_MODEL
 
-    # ── Intento 2: Groq (si Gemini falló) ──
+    # ── Intento 1: LLM principal ──
+    modelo_usado = primary_model
+    datos = None
+    if primary_key:
+        respuesta = primary_fn(prompt, primary_key)
+        datos = parsear_json_gemini(respuesta)
+
+    # ── Intento 2: LLM de respaldo ──
     if not datos or "tematica_principal" not in datos:
-        if groq_api_key:
-            print(f"   ⚠️  Gemini no respondió, intentando Groq …")
-            modelo_usado = GROQ_MODEL
-            respuesta = llamar_groq(prompt, groq_api_key)
+        if backup_key:
+            modelo_usado = backup_model
+            respuesta = backup_fn(prompt, backup_key)
             datos = parsear_json_gemini(respuesta)
-        else:
-            datos = None
 
-    # ── Intento 3: regex (si ambos LLM fallaron) ──
+    # ── Intento 3: regex ──
     if not datos or "tematica_principal" not in datos:
-        print(f"   ⚠️  LLMs no devolvieron JSON válido, usando regex")
         return clasificar_regex(noticia)
 
     # Normalizar tema principal
@@ -1170,11 +1271,11 @@ def main():
         noticias = noticias[: args.limite]
         print(f"   (limitado a {args.limite})")
 
-    # ── Clasificación (paralela con rate limiter global) ──
+    # ── Clasificación (paralela con rate limiters por API) ──
     clasificaciones: list[dict | None] = [None] * len(noticias)
 
     if args.solo_regex:
-        # Regex puro: sin LLM, sin rate limit, puede ir secuencial (muy rápido)
+        # Regex puro: secuencial y rápido
         print(f"\n🏷️  Clasificando {len(noticias)} noticias (modo regex) …")
         for i, noticia in enumerate(noticias, 1):
             titulo_corto = (noticia.get("titulo") or "?")[:70]
@@ -1188,30 +1289,29 @@ def main():
                 f"| {clasif['confianza_clasificacion']}"
             )
     else:
-        # LLM: paralelizar con workers + rate limiter global compartido
         workers = max(1, min(MAX_WORKERS_PARALELOS, len(noticias)))
-        rate_limiter = RateLimiter(RATE_LIMIT_RPM)
-        tiempo_inicio = time.time()
-        tiempo_estimado_min = len(noticias) / RATE_LIMIT_RPM
+        # Estimar tiempo según LLM principal (el que cargará más)
+        rpm_efectivo = GROQ_RPM if LLM_PRINCIPAL == "groq" else GEMINI_RPM
+        tiempo_est = len(noticias) / rpm_efectivo
         print(f"\n🏷️  Clasificando {len(noticias)} noticias en PARALELO …")
-        print(f"   ⚙️  Workers concurrentes: {workers}")
-        print(f"   ⚙️  Rate limit global: {RATE_LIMIT_RPM} req/min")
-        print(f"   ⏱️  Tiempo estimado: ~{tiempo_estimado_min:.1f} min")
+        print(f"   ⚙️  LLM principal: {LLM_PRINCIPAL.upper()} "
+              f"(fallback: {'gemini' if LLM_PRINCIPAL=='groq' else 'groq'})")
+        print(f"   ⚙️  Workers: {workers}")
+        print(f"   ⚙️  Rate limits: Gemini {GEMINI_RPM} RPM, "
+              f"Groq {GROQ_RPM} RPM (por API)")
+        print(f"   ⏱️  Tiempo estimado: ~{tiempo_est:.1f} min")
 
+        tiempo_inicio = time.time()
         contador_lock = Lock()
         procesadas = {"n": 0}
 
         def _procesar_una(idx: int, noticia: dict) -> tuple[int, dict]:
-            """Worker: espera cupo del rate limiter, llama al LLM, retorna."""
-            rate_limiter.wait_for_slot()
             clasif = clasificar_noticia(noticia, api_key, groq_api_key)
             with contador_lock:
                 procesadas["n"] += 1
                 n = procesadas["n"]
-            titulo_corto = (noticia.get("titulo") or "?")[:70]
-            prior_origen = noticia.get("prioridad_origen", "?")
-            # Imprimir dentro del lock para que el log no se interleave feo
-            with contador_lock:
+                titulo_corto = (noticia.get("titulo") or "?")[:70]
+                prior_origen = noticia.get("prioridad_origen", "?")
                 print(f"   [{n}/{len(noticias)}] {titulo_corto}")
                 print(
                     f"           → {clasif['tematica_principal']} "
@@ -1232,19 +1332,16 @@ def main():
                     clasificaciones[idx] = clasif
                 except Exception as e:
                     idx = futures[future]
-                    print(f"   ❌ Error procesando noticia {idx + 1}: {e}")
-                    # Fallback a regex para esta noticia
+                    print(f"   ❌ Error noticia {idx + 1}: {e}")
                     clasificaciones[idx] = clasificar_regex(noticias[idx])
 
-        tiempo_real_min = (time.time() - tiempo_inicio) / 60.0
-        print(f"\n   ✅ Clasificación paralela terminada en "
-              f"{tiempo_real_min:.1f} min "
-              f"(estimado {tiempo_estimado_min:.1f} min)")
+        tiempo_real = (time.time() - tiempo_inicio) / 60.0
+        print(f"\n   ✅ Clasificación terminada en {tiempo_real:.1f} min "
+              f"(estimado {tiempo_est:.1f} min)")
 
-    # Validación defensiva: ninguna debe quedar en None
+    # Defensive: ninguna debe quedar en None
     for i, c in enumerate(clasificaciones):
         if c is None:
-            print(f"   ⚠️  Noticia {i + 1} no se clasificó, usando regex")
             clasificaciones[i] = clasificar_regex(noticias[i])
 
     # Nota: el filtro de prioridad BAJA se realiza ANTES de la
