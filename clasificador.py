@@ -42,6 +42,7 @@ from config import (
     ENTES_ELEVAN_MEDIA,
     ENTES_ELEVAN_PRIORIDAD_1,
     ENTES_PRIORIZACION_ALTA,
+    EXPRESIONES_TEMPORALES,
     GEMINI_API_URL,
     GEMINI_MODEL,
     GEMINI_RPM,
@@ -59,6 +60,7 @@ from config import (
     PALABRAS_ENTES_ELEVAN_MEDIA,
     PATRON_CIFRAS,
     PATRON_CIFRAS_EN_LETRAS,
+    PATRON_FECHA_ABSOLUTA,
     PATRONES_TEMAS,
     PATRONES_VALORES_COMPARATIVOS,
     PAUSA_REINTENTO_BASE,
@@ -402,12 +404,16 @@ def clasificar_regex(noticia: dict) -> dict:
         tematica_principal, entes_detectados, tiene_cifras, texto_lower
     )
 
-    # prioridad_1 con reglas nuevas: ALTA (Presidencia/MDI + cifras),
-    # MEDIA (otros entes + cifras), "" (sin cifras o sin ente).
-    valor_tema = detalles_temas.get(tematica_principal, {}).get("valor")
+    # prioridad_1 con nueva regla (tema + ente + temporalidad).
+    # El regex-only no detecta temporalidad vía LLM, pero la función
+    # _tiene_temporalidad escanea el texto directamente.
     prioridad_1 = _calcular_prioridad_1(
-        tematica_principal, entes_detectados, tiene_cifras, texto_lower,
-        valor_tema=valor_tema,
+        tematica_principal, entes_detectados, texto_lower,
+        temporalidad_llm=False, fecha_contextual="",
+    )
+    # Red de seguridad local: intenta codificar una fecha relativa
+    fecha_ctx_regex = _codificar_fecha_relativa(
+        texto_lower, noticia.get("fecha_publicacion", ""),
     )
 
     return {
@@ -415,6 +421,8 @@ def clasificar_regex(noticia: dict) -> dict:
         "tematicas_detectadas": temas_detectados,
         "entes_mencionados": entes_detectados,
         "tiene_cifras_comparativas": tiene_cifras,
+        "tiene_temporalidad": _tiene_temporalidad(texto_lower),
+        "fecha_contextual": fecha_ctx_regex,
         "detalles_temas": detalles_temas,
         "prioridad": prioridad,
         "prioridad_1": prioridad_1,
@@ -668,16 +676,26 @@ def clasificar_noticia(noticia: dict, api_key: str,
 
     prioridad = _calcular_prioridad(tema_p, entes, cifras, texto_completo)
 
+    # Extraer señales de temporalidad que vinieron del LLM
+    temporalidad_llm = bool(datos.get("tiene_temporalidad", False))
+    fecha_contextual = str(datos.get("fecha_contextual", "") or "").strip()
+
+    # Si el LLM no codificó fecha_contextual, intentar local
+    if not fecha_contextual:
+        fecha_contextual = _codificar_fecha_relativa(
+            texto_completo, noticia.get("fecha_publicacion", ""),
+        )
+
     # prioridad_1: SIEMPRE se calcula localmente con reglas estrictas.
-    # Devuelve "ALTA", "MEDIA" o "" (vacío) según:
-    # - Requisito mínimo: tema + cifras del tema + algún ente
-    # - ALTA si menciona Presidencia o Ministerio del Interior
-    # - MEDIA si solo menciona Policía/Defensa/SNAI/ECU 911
-    # El valor del tema principal se pasa para que el cálculo de cifras
-    # pueda considerar lo que el LLM ya extrajo.
-    valor_tema = detalles.get(tema_p, {}).get("valor")
+    # Devuelve "ALTA", "MEDIA" o "BAJA" según:
+    # - Requisitos obligatorios: tema + ente + temporalidad
+    # - ALTA si menciona a Presidente (Noboa) o Ministro (Reimberg)
+    # - MEDIA si solo menciona otros entes
+    # - BAJA si falta alguno de los tres requisitos
     prioridad_1 = _calcular_prioridad_1(
-        tema_p, entes, cifras, texto_completo, valor_tema=valor_tema,
+        tema_p, entes, texto_completo,
+        temporalidad_llm=temporalidad_llm,
+        fecha_contextual=fecha_contextual,
     )
 
     return {
@@ -685,6 +703,8 @@ def clasificar_noticia(noticia: dict, api_key: str,
         "tematicas_detectadas": temas_det,
         "entes_mencionados": entes,
         "tiene_cifras_comparativas": cifras,
+        "tiene_temporalidad": temporalidad_llm or bool(fecha_contextual),
+        "fecha_contextual": fecha_contextual,
         "detalles_temas": detalles,
         "prioridad": prioridad,
         "prioridad_1": prioridad_1,
@@ -748,83 +768,159 @@ _PATRON_NUMERO_LETRAS = re.compile(
 )
 
 
-def _tiene_cifras_del_tema(
-    valor_tema,
-    cifras_comparativas: bool,
+# Patrones compilados para detección de temporalidad
+_PATRON_FECHA_ABS_COMP = re.compile(PATRON_FECHA_ABSOLUTA, re.IGNORECASE)
+_PATRONES_TEMPORALES_COMP = [
+    re.compile(p, re.IGNORECASE) for p in EXPRESIONES_TEMPORALES
+]
+
+
+def _tiene_temporalidad(
     texto_lower: str,
+    temporalidad_llm: bool = False,
+    fecha_contextual: str = "",
 ) -> bool:
-    """Decide si la noticia contiene cifras numéricas relacionadas al tema.
+    """Decide si la noticia contiene al menos una fecha o expresión temporal.
 
-    Como el tema de seguridad ya se validó aparte, cualquier cifra razonable
-    en el texto cuenta como cifra del tema. Chequea cuatro fuentes:
-      1) el LLM extrajo un valor numérico para el tema principal
-      2) el LLM marcó tiene_cifras_comparativas = true
-      3) el texto contiene cualquier dígito (excepto años 19xx/20xx sueltos)
-      4) el texto contiene un número escrito en LETRAS (tres, una, docena…)
+    Chequea cuatro fuentes:
+      1) el LLM marcó tiene_temporalidad = true
+      2) el LLM devolvió una fecha_contextual no vacía
+      3) el texto contiene una fecha absoluta ("15 de diciembre", "diciembre
+         de 2026", "2026-12-15")
+      4) el texto contiene una expresión temporal relativa ("ayer", "la
+         semana pasada", "hace 3 días", "a inicios de noviembre", etc.)
     """
-    # (1) valor del LLM
-    if valor_tema is not None and str(valor_tema).strip() not in ("", "null"):
-        try:
-            float(str(valor_tema).replace(",", ""))
-            return True
-        except (ValueError, TypeError):
-            pass
+    # (1) marca del LLM
+    if temporalidad_llm:
+        return True
 
-    # (2) marca de comparativas del LLM
-    if cifras_comparativas:
+    # (2) fecha codificada por el LLM
+    if fecha_contextual and str(fecha_contextual).strip():
         return True
 
     if not texto_lower:
         return False
 
-    # (3) cualquier dígito en el texto (excepto años)
-    if _PATRON_DIGITO.search(texto_lower):
+    # (3) fecha absoluta en texto
+    if _PATRON_FECHA_ABS_COMP.search(texto_lower):
         return True
 
-    # (4) cifras escritas en letras SIN artículos ("tres muertos", "docena"…).
-    # Los artículos un/una/uno están fuera por falsos positivos.
-    if _PATRON_NUMERO_LETRAS.search(texto_lower):
-        return True
-
-    # (5) red de seguridad contextual: "un/una/uno + sustantivo del tema"
-    # (ej. "una tonelada de cocaína", "un hombre fue asesinado").  Este
-    # patrón exige que después del artículo venga una palabra clave del
-    # tema de seguridad, así que evita los falsos positivos de "un discurso".
-    if re.search(PATRON_CIFRAS_EN_LETRAS, texto_lower):
-        return True
+    # (4) expresiones temporales relativas
+    for pat in _PATRONES_TEMPORALES_COMP:
+        if pat.search(texto_lower):
+            return True
 
     return False
+
+
+def _codificar_fecha_relativa(
+    texto_lower: str,
+    fecha_publicacion: str,
+) -> str:
+    """Red de seguridad local: codifica una expresión temporal relativa a
+    fecha YYYY-MM-DD usando fecha_publicacion como referencia.
+
+    Es un best-effort: solo cubre los casos más comunes (ayer, hoy, la
+    semana pasada, hace N días, etc.).  El LLM hace el trabajo fino en
+    `fecha_contextual`; esto es solo respaldo cuando el LLM falla.
+    """
+    from datetime import timedelta
+    # Parsear fecha_publicacion
+    base = None
+    if fecha_publicacion:
+        for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
+                    "%d/%m/%Y", "%d-%m-%Y"):
+            try:
+                base = datetime.strptime(fecha_publicacion[:19], fmt)
+                break
+            except (ValueError, TypeError):
+                pass
+    if base is None:
+        return ""
+
+    def fmt(d: datetime) -> str:
+        return d.strftime("%Y-%m-%d")
+
+    if re.search(r"\bhoy\b", texto_lower):
+        return fmt(base)
+    if re.search(r"\b(?:ayer|anoche)\b", texto_lower):
+        return fmt(base - timedelta(days=1))
+    if re.search(r"\banteayer\b", texto_lower):
+        return fmt(base - timedelta(days=2))
+    if re.search(r"\bmañana\b", texto_lower):
+        return fmt(base + timedelta(days=1))
+
+    # "hace N días/semanas/meses"
+    m = re.search(
+        r"\bhace\s+(\d+)\s+(d[ií]as?|semanas?|meses?|a[ñn]os?)\b",
+        texto_lower,
+    )
+    if m:
+        n = int(m.group(1))
+        unidad = m.group(2)
+        if "día" in unidad or "dia" in unidad:
+            return fmt(base - timedelta(days=n))
+        if "semana" in unidad:
+            return fmt(base - timedelta(weeks=n))
+        if "mes" in unidad:
+            return fmt(base - timedelta(days=30 * n))  # aprox
+        if "año" in unidad or "ano" in unidad:
+            return fmt(base - timedelta(days=365 * n))  # aprox
+
+    # "la semana pasada" → lunes de la semana anterior
+    if re.search(r"\b(?:la\s+)?semana\s+pasad[ao]\b", texto_lower):
+        dias_al_lunes = base.weekday()
+        lunes_esta = base - timedelta(days=dias_al_lunes)
+        lunes_anterior = lunes_esta - timedelta(days=7)
+        return fmt(lunes_anterior)
+
+    # "mes pasado" → primer día del mes anterior
+    if re.search(r"\bmes\s+pasad[ao]\b", texto_lower):
+        primer_dia_este = base.replace(day=1)
+        ultimo_dia_anterior = primer_dia_este - timedelta(days=1)
+        return fmt(ultimo_dia_anterior.replace(day=1))
+
+    # "este año" → año base
+    if re.search(r"\beste\s+a[ñn]o\b", texto_lower):
+        return str(base.year)
+    if re.search(r"\ba[ñn]o\s+(?:pasad[ao]|anterior)\b", texto_lower):
+        return str(base.year - 1)
+
+    return ""
 
 
 def _calcular_prioridad_1(
     tema: str,
     entes: list[str],
-    cifras_comparativas: bool,
     texto_lower: str = "",
-    valor_tema=None,
+    temporalidad_llm: bool = False,
+    fecha_contextual: str = "",
 ) -> str:
-    """Calcula prioridad_1 según la regla acordada con Gaby.
+    """Calcula prioridad_1 según la nueva regla acordada con Gaby (29/12/2026).
 
     Reglas:
-    - Requisito MÍNIMO: tema de seguridad + cifras del tema + algún ente
-      mencionado. Si falta cualquiera de los tres → "" (cadena vacía).
-    - "ALTA": menciona a Presidencia o Ministerio del Interior.
-    - "MEDIA": menciona SOLO otros entes (Policía Nacional, Ministerio de
-      Defensa Nacional, SNAI, ECU 911) — sin Presidencia ni MDI.
+    - Requisitos OBLIGATORIOS (los tres): tema de seguridad + algún ente +
+      al menos una fecha o expresión temporal.  Si falta alguno → "BAJA".
+    - "ALTA": el ente incluye al Presidente (Daniel Noboa) o al Ministro
+      del Interior (John Reimberg), uno u otro o ambos.
+    - "MEDIA": menciona a otros entes (Presidencia-institución, Ministerio
+      del Interior-institución, Policía Nacional, Ministerio de Defensa
+      Nacional, SNAI, ECU 911) pero NO a Noboa ni a Reimberg.
+    - "BAJA": cualquier caso que no cumpla los tres requisitos.
 
     Returns:
-        "ALTA", "MEDIA", o "" (cadena vacía si no se puede categorizar).
+        "ALTA", "MEDIA" o "BAJA".
     """
-    # Debe haber tema real (no 'otros_delitos')
+    # Requisito 1 — Tema real (no 'otros_delitos')
     es_tema_real = tema in TEMAS and tema != "otros_delitos"
     if not es_tema_real:
-        return ""
+        return "BAJA"
 
-    # Requisito 1 — Cifras numéricas del tema
-    if not _tiene_cifras_del_tema(valor_tema, cifras_comparativas, texto_lower):
-        return ""
+    # Requisito 2 — Temporalidad (fecha o expresión temporal)
+    if not _tiene_temporalidad(texto_lower, temporalidad_llm, fecha_contextual):
+        return "BAJA"
 
-    # Requisito 2 — Al menos un ente mencionado.
+    # Requisito 3 — Al menos un ente mencionado.
     # Chequea tanto la lista del LLM como palabras en el texto.
     entes_alta = [e for e in entes if e in ENTES_ELEVAN_PRIORIDAD_1]
     entes_media = [e for e in entes if e in ENTES_ELEVAN_MEDIA]
@@ -844,14 +940,15 @@ def _calcular_prioridad_1(
                 entes_media.append(ente_nombre)
                 break
 
-    # ALTA gana sobre MEDIA cuando ambos están presentes
+    # ALTA gana sobre MEDIA: si menciona a Noboa/Reimberg es ALTA
+    # aunque también mencione a Policía u otros
     if entes_alta:
         return "ALTA"
     if entes_media:
         return "MEDIA"
 
-    # Sin ningún ente → sin categoría
-    return ""
+    # Sin ningún ente → BAJA
+    return "BAJA"
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1373,8 +1470,8 @@ def main():
 
     print(f"\n🔍 Filtro por prioridad_1 (solo ALTA/MEDIA se escriben):")
     print(f"   ✅ Pasan filtro:  {len(noticias_filtradas)}")
-    print(f"   🚫 Descartadas:   {total_descartadas}  "
-          f"(sin cifras del tema o sin ente institucional)")
+    print(f"   🚫 Descartadas (BAJA): {total_descartadas}  "
+          f"(falta tema, ente o temporalidad)")
     if descartadas:
         print(f"   Detalle de descartadas (hasta 15):")
         for n, c in descartadas[:15]:
@@ -1429,7 +1526,7 @@ def main():
     for fila_r, c in zip(filas, clasificaciones):
         po = fila_r.get("prioridad", "?")
         conteo_origen[po] = conteo_origen.get(po, 0) + 1
-        p1 = (c.get("prioridad_1") or "").upper() or "(vacío)"
+        p1 = (c.get("prioridad_1") or "BAJA").upper() or "BAJA"
         conteo_p1[p1] = conteo_p1.get(p1, 0) + 1
 
     print("\n" + "=" * 60)
@@ -1443,7 +1540,7 @@ def main():
         if p in conteo_origen:
             print(f"    {p}: {conteo_origen[p]}")
     print("  Prioridad_1 (calculada):")
-    for p in ["ALTA", "MEDIA"]:
+    for p in ["ALTA", "MEDIA", "BAJA"]:
         if p in conteo_p1:
             print(f"    {p}: {conteo_p1[p]}")
     if duplicados_map:
