@@ -260,17 +260,18 @@ EXPRESIONES_TEMPORALES = [
     r"\ba\s+las?\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|h|horas?)\b",
 ]
 
+# PATRONES_VALORES_COMPARATIVOS — solo cifras reales con contexto
+# comparativo. Antes mezclaba expresiones puramente temporales ("semana
+# pasada") que ahora se detectan por separado en EXPRESIONES_TEMPORALES.
+# Dejar aquí solo lo que es realmente "cifra" o "comparación numérica".
 PATRONES_VALORES_COMPARATIVOS = [
     r'\d+\s*(%|por\s*ciento)',
     r'\d+\s*(casos?|muertos?|detenidos?|personas?|víctimas?|toneladas?|kilos?'
     r'|armas?|homicidios?|robos?|femicidios?|heridos?|procesados?)',
     r'(aumentó?|disminuyó?|creció?|bajó?|subió?|redujo?|incrementó?)\s*(en\s+)?\d+',
-    r'(comparad[oa]|respecto\s+(a|al)|en\s+relación\s+(con|a)|frente\s+a|versus|vs\.?)',
-    r'(año|mes|semana|trimestre|semestre|periodo)\s+(anterior|pasad[oa]|previo)',
-    r'(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|'
-    r'noviembre|diciembre)\s+de\s+20\d{2}',
+    r'(comparad[oa]|respecto\s+(a|al)|en\s+relación\s+(con|a)|frente\s+a|versus|vs\.?)\s+\d',
     r'20\d{2}\s*[-–]\s*20\d{2}',
-    r'(tasa|índice|indicador|estadística)\s+de',
+    r'(tasa|índice|indicador|estadística)\s+de\s+\d',
     r'\d+\s*de\s+cada\s+\d+',
 ]
 
@@ -421,17 +422,22 @@ ENTES INSTITUCIONALES (lista exacta — usar estos nombres en "entes_mencionados
 CLASIFICACIÓN DE PRIORIDAD_1 (distinta de la columna "prioridad" que viene de Captura).
 Devuelve UNO de estos tres valores: "ALTA", "MEDIA", o "BAJA".
 
-Requisitos para categorizar la noticia (los TRES son obligatorios para ALTA o MEDIA):
+Requisitos para categorizar la noticia (LOS CUATRO son obligatorios para ALTA o MEDIA).
+Esta combinación permite el CONTRASTE con bases de datos oficiales: tenemos qué (tema),
+cuánto (cifra), quién lo dijo o actuó (ente), y cuándo ocurrió (temporalidad):
   (1) TEMA: la noticia aborda al menos una de las 13 temáticas de seguridad.
-  (2) ENTE: la noticia menciona AL MENOS UN ENTE institucional del listado arriba.
-  (3) TEMPORALIDAD: la noticia contiene AL MENOS UNA fecha o expresión temporal
-      — esto puede ser:
-      · una fecha explícita: "15 de diciembre de 2026", "diciembre 2026", "2026-12-15"
-      · una expresión relativa: "ayer", "hoy", "la semana pasada", "el lunes",
+  (2) CIFRAS DEL TEMA: la noticia contiene al menos una cifra numérica relacionada
+      al tema (en dígitos o en letras: "tres muertos", "una tonelada", "40%",
+      "6.889 homicidios", "500 detenciones").  Si el único número presente es un
+      año suelto sin otra cifra, NO cuenta.
+  (3) ENTE: la noticia menciona AL MENOS UN ENTE institucional del listado arriba.
+  (4) TEMPORALIDAD: la noticia contiene AL MENOS UNA fecha o expresión temporal:
+      · fecha explícita: "15 de diciembre de 2026", "diciembre 2026", "2026-12-15"
+      · expresión relativa: "ayer", "hoy", "la semana pasada", "el lunes",
         "a inicios de la semana", "hace 3 días", "en noviembre", "este año"
-      · un periodo: "el primer trimestre", "los primeros 10 meses"
+      · periodo: "el primer trimestre", "los primeros 10 meses"
 
-Si cualquiera de los tres falta → prioridad_1 = "BAJA".
+Si cualquiera de los CUATRO falta → prioridad_1 = "BAJA".
 
 Si se cumplen los tres requisitos, decide ALTA vs MEDIA por quién es el ente:
 - "ALTA" — la noticia menciona al PRESIDENTE DANIEL NOBOA o al MINISTRO DEL
