@@ -161,26 +161,27 @@ PALABRAS_ENTES_ALTA = []
 for _e in ENTES_PRIORIZACION_ALTA:
     PALABRAS_ENTES_ALTA.extend(ENTES[_e])
 
-# "prioridad_1" (col BD) — entes cuya mención eleva a ALTA. Son los
-# CUATRO del gobierno central: Presidente (persona), Presidencia
-# (institución), Ministro (persona del Interior), Ministerio del
-# Interior (institución).  Si la noticia menciona cualquiera de estos
-# + cifras numéricas del tema, se categoriza ALTA.
+# "prioridad_1" (col BD) — entes cuya mención eleva a ALTA. SOLO las
+# dos personas que encabezan la política pública de seguridad en Ecuador:
+# Daniel Noboa (Presidente) y John Reimberg (Ministro del Interior).
+# Las instituciones "Presidencia" y "Ministerio del Interior" sin cita
+# a la persona van a MEDIA, no a ALTA.
 ENTES_ELEVAN_PRIORIDAD_1 = [
     "Presidente",
-    "Presidencia",
     "Ministro",
-    "Ministerio del Interior",
 ]
 
 PALABRAS_ENTES_ELEVAN_P1 = []
 for _e in ENTES_ELEVAN_PRIORIDAD_1:
     PALABRAS_ENTES_ELEVAN_P1.extend(ENTES[_e])
 
-# Entes que elevan solo a MEDIA (Policía Nacional + resto) — útiles para
-# contrastar valores con BD pero de menor nivel jerárquico que el
-# gobierno central.
+# Entes que elevan solo a MEDIA — todas las instituciones (Presidencia,
+# MDI) y otros entes de seguridad (Policía, Defensa, SNAI, ECU 911).
+# Útiles para contraste con BD pero de menor nivel jerárquico que
+# Noboa/Reimberg.
 ENTES_ELEVAN_MEDIA = [
+    "Presidencia",
+    "Ministerio del Interior",
     "Policía Nacional",
     "Ministerio de Defensa Nacional",
     "SNAI",
@@ -190,6 +191,74 @@ ENTES_ELEVAN_MEDIA = [
 PALABRAS_ENTES_ELEVAN_MEDIA = []
 for _e in ENTES_ELEVAN_MEDIA:
     PALABRAS_ENTES_ELEVAN_MEDIA.extend(ENTES[_e])
+
+# ═══════════════════════════════════════════════════════════
+# DETECCIÓN DE TEMPORALIDAD (requisito nuevo para prioridad_1)
+# ═══════════════════════════════════════════════════════════
+# Una noticia debe tener AL MENOS UNA fecha o expresión temporal para
+# ser ALTA/MEDIA. Se detecta tanto fechas absolutas ("15 de diciembre
+# de 2026") como expresiones relativas ("ayer", "la semana pasada"),
+# que luego pueden codificarse a una fecha exacta usando la fecha
+# de publicación como referencia.
+
+# Fechas absolutas: días numerados + mes, mes + año, formatos ISO.
+PATRON_FECHA_ABSOLUTA = (
+    r"\b("
+    r"\d{1,2}\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|"
+    r"agosto|septiembre|octubre|noviembre|diciembre)"
+    r"(?:\s+(?:de|del)\s+\d{4})?"
+    r"|(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|"
+    r"octubre|noviembre|diciembre)\s+(?:de|del)\s+\d{4}"
+    r"|\d{4}-\d{2}-\d{2}"
+    r"|\d{1,2}/\d{1,2}/\d{2,4}"
+    r")\b"
+)
+
+# Expresiones temporales relativas y adverbios de tiempo que el LLM
+# (o la red de seguridad regex) debe reconocer como "temporalidad".
+EXPRESIONES_TEMPORALES = [
+    # Días relativos
+    r"\bhoy\b", r"\bayer\b", r"\bmañana\b", r"\banteayer\b",
+    r"\banoche\b", r"\besta\s+mañana\b", r"\besta\s+tarde\b",
+    r"\besta\s+noche\b", r"\besta\s+madrugada\b",
+    # Semanas
+    r"\besta\s+semana\b", r"\bla\s+semana\s+pasad[ao]\b",
+    r"\bsemana\s+anterior\b", r"\bpr[oó]xima\s+semana\b",
+    r"\ba\s+inicios?\s+de\s+(?:la\s+)?semana\b",
+    r"\ba\s+finales?\s+de\s+(?:la\s+)?semana\b",
+    r"\b(?:el\s+)?(?:lunes|martes|mi[eé]rcoles|jueves|viernes|"
+    r"s[aá]bado|domingo)(?:\s+pasad[ao])?\b",
+    # Meses
+    r"\beste\s+mes\b", r"\bmes\s+pasad[ao]\b", r"\bmes\s+anterior\b",
+    r"\bpr[oó]ximo\s+mes\b",
+    r"\ba\s+inicios?\s+de\s+(?:este\s+|el\s+)?mes\b",
+    r"\ba\s+finales?\s+de\s+(?:este\s+|el\s+)?mes\b",
+    r"\ba\s+inicios?\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|"
+    r"julio|agosto|septiembre|octubre|noviembre|diciembre)\b",
+    r"\ba\s+finales?\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|"
+    r"julio|agosto|septiembre|octubre|noviembre|diciembre)\b",
+    # Años
+    r"\beste\s+a[ñn]o\b", r"\ba[ñn]o\s+pasad[ao]\b",
+    r"\ba[ñn]o\s+anterior\b", r"\bpr[oó]ximo\s+a[ñn]o\b",
+    r"\ben\s+(?:20\d{2})\b",
+    # "en <mes>" o "en <mes> de YYYY" — la fecha queda implícita por mes
+    r"\ben\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|"
+    r"septiembre|octubre|noviembre|diciembre)(?:\s+(?:de|del)\s+20\d{2})?\b",
+    # "hace X tiempo"
+    r"\bhace\s+\d+\s+(?:d[ií]as?|semanas?|meses?|a[ñn]os?)\b",
+    r"\bhace\s+(?:un[ao]?|dos|tres|cuatro|cinco)\s+"
+    r"(?:d[ií]as?|semanas?|meses?|a[ñn]os?)\b",
+    # Durante/desde
+    r"\bdesde\s+(?:ayer|hoy|anoche|el\s+(?:lunes|martes|mi[eé]rcoles|"
+    r"jueves|viernes|s[aá]bado|domingo))\b",
+    r"\bdurante\s+(?:esta\s+semana|el\s+mes|el\s+a[ñn]o)\b",
+    # Trimestres / periodos
+    r"\b(?:primer|segundo|tercer|cuarto)\s+trimestre\b",
+    r"\b(?:primer|segundo)\s+semestre\b",
+    r"\bprimeros?\s+\d+\s+(?:d[ií]as?|semanas?|meses?)\s+(?:de|del)\b",
+    # Horas específicas con fecha implícita
+    r"\ba\s+las?\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|h|horas?)\b",
+]
 
 PATRONES_VALORES_COMPARATIVOS = [
     r'\d+\s*(%|por\s*ciento)',
@@ -350,25 +419,39 @@ ENTES INSTITUCIONALES (lista exacta — usar estos nombres en "entes_mencionados
   - "ECU 911"                  (ECU 911, ECU911)
 
 CLASIFICACIÓN DE PRIORIDAD_1 (distinta de la columna "prioridad" que viene de Captura).
-Devuelve UNO de estos tres valores: "ALTA", "MEDIA", o "" (cadena vacía).
+Devuelve UNO de estos tres valores: "ALTA", "MEDIA", o "BAJA".
 
-Requisito MÍNIMO para asignar categoría (ALTA o MEDIA):
-  (1) La noticia debe contener CIFRAS numéricas del tema (en dígitos o en letras:
-      "tres muertos", "una tonelada", "40%" valen por igual).
-  (2) La noticia debe mencionar AL MENOS UN ENTE institucional de los listados arriba.
-Si falta cualquiera de los dos requisitos → prioridad_1 = "" (cadena vacía). La
-noticia no se puede contrastar contra bases de datos y queda pendiente de revisión.
+Requisitos para categorizar la noticia (los TRES son obligatorios para ALTA o MEDIA):
+  (1) TEMA: la noticia aborda al menos una de las 13 temáticas de seguridad.
+  (2) ENTE: la noticia menciona AL MENOS UN ENTE institucional del listado arriba.
+  (3) TEMPORALIDAD: la noticia contiene AL MENOS UNA fecha o expresión temporal
+      — esto puede ser:
+      · una fecha explícita: "15 de diciembre de 2026", "diciembre 2026", "2026-12-15"
+      · una expresión relativa: "ayer", "hoy", "la semana pasada", "el lunes",
+        "a inicios de la semana", "hace 3 días", "en noviembre", "este año"
+      · un periodo: "el primer trimestre", "los primeros 10 meses"
 
-Si se cumplen los dos requisitos:
-- "ALTA" — la noticia menciona a cualquiera de estos CUATRO entes:
-  "Presidente", "Presidencia", "Ministro" o "Ministerio del Interior" (como actor,
-  fuente, o simple cita en cualquier parte del texto). Si menciona a varios entes
-  (ej. Presidente + Policía), SIGUE siendo ALTA — el de más alto rango prevalece.
-- "MEDIA" — la noticia menciona ÚNICAMENTE a la Policía Nacional, al Ministerio de
-  Defensa Nacional, al SNAI o al ECU 911 (uno o varios de estos), pero NO menciona
-  a Presidente, Presidencia, Ministro ni Ministerio del Interior.
+Si cualquiera de los tres falta → prioridad_1 = "BAJA".
 
-NO uses "BAJA" — esa categoría se eliminó.
+Si se cumplen los tres requisitos, decide ALTA vs MEDIA por quién es el ente:
+- "ALTA" — la noticia menciona al PRESIDENTE DANIEL NOBOA o al MINISTRO DEL
+  INTERIOR JOHN REIMBERG (uno u otro o ambos, como actor, fuente o cita).
+  Pueden detectarse por: "Presidente", "Daniel Noboa", "Noboa", "Ministro del
+  Interior", "John Reimberg", "Reimberg". En "entes_mencionados" usa los
+  nombres "Presidente" y/o "Ministro".
+- "MEDIA" — la noticia menciona a cualquier ente del listado EXCEPTO a Noboa o
+  Reimberg: Presidencia (institución sin cita a Noboa), Ministerio del Interior
+  (institución sin cita a Reimberg), Policía Nacional, Ministerio de Defensa
+  Nacional, SNAI o ECU 911.
+
+CAMPO ESPECIAL "fecha_contextual" — codifica la temporalidad a formato YYYY-MM-DD
+cuando sea posible, usando la FECHA de la noticia como referencia. Ejemplos:
+- Noticia del 15/12/2026 dice "ayer" → fecha_contextual = "2026-12-14"
+- Noticia del 15/12/2026 dice "la semana pasada" → "2026-12-08" (lunes anterior)
+- Noticia del 15/12/2026 dice "hace 3 días" → "2026-12-12"
+- Si solo menciona "a inicios de noviembre" → "2026-11-01"
+- Si no es posible precisar → usa la expresión literal (ej. "este año")
+- Si no hay temporalidad → "" (cadena vacía)
 
 Responde EXACTAMENTE con este formato JSON (sin texto adicional):
 {{
@@ -376,7 +459,9 @@ Responde EXACTAMENTE con este formato JSON (sin texto adicional):
   "tematicas_detectadas": ["tema1", "tema2"],
   "entes_mencionados": ["ente1", "ente2"],
   "tiene_cifras_comparativas": true/false,
-  "prioridad_1": "ALTA o MEDIA o cadena vacía (sin BAJA)",
+  "tiene_temporalidad": true/false,
+  "fecha_contextual": "YYYY-MM-DD o expresión literal o cadena vacía",
+  "prioridad_1": "ALTA o MEDIA o BAJA",
   "homicidios_intencionales": {{"detectado": "SI/NO", "valor": null, "tipo_valor": null}},
   "toques_de_queda": {{"detectado": "SI/NO", "valor": null, "tipo_valor": null}},
   "estados_de_excepcion": {{"detectado": "SI/NO", "valor": null, "tipo_valor": null}},
