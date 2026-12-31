@@ -7,10 +7,9 @@ los resultados de vuelta a Sheets.
 
 Uso (GitHub Actions o local):
   python clasificador.py                        # clasifica todo
-  python clasificador.py --solo-regex            # sin LLM
-  python clasificador.py --incluir-baja          # incluye prioridad BAJA
-  python clasificador.py --limite 20             # máx 20 noticias
-  python clasificador.py --hoja "Captura_Nov"    # hoja origen personalizada
+  python clasificador.py --solo-regex           # sin LLM
+  python clasificador.py --limite 20            # máx 20 noticias
+  python clasificador.py --hoja "Captura_Nov"   # hoja origen personalizada
 """
 
 import argparse
@@ -29,7 +28,6 @@ import requests
 from config import (
     CIRCUIT_BREAKER_COOLDOWN_S,
     CIRCUIT_BREAKER_FAILS,
-    COL_PRIORIDAD_ORIGEN,
     COLS_CLASIFICACION,
     COLS_DATOS,
     COLS_DUPLICADOS,
@@ -43,6 +41,7 @@ from config import (
     ENTES_ELEVAN_PRIORIDAD_1,
     ENTES_PRIORIZACION_ALTA,
     EXPRESIONES_TEMPORALES,
+    PATRONES_DECLARACION_ALTA,
     GEMINI_API_URL,
     GEMINI_MODEL,
     GEMINI_RPM,
@@ -64,7 +63,6 @@ from config import (
     PATRONES_TEMAS,
     PATRONES_VALORES_COMPARATIVOS,
     PAUSA_REINTENTO_BASE,
-    PRIORIDADES_PERMITIDAS,
     PROMPT_CLASIFICACION,
     PROMPT_DUPLICADOS,
     REVISORES_ACTIVOS,
@@ -288,65 +286,6 @@ def preparar_noticias(registros: list[dict]) -> list[dict]:
 
 
 # ═══════════════════════════════════════════════════════════
-# PRE-FILTRO POR PRIORIDAD DE ORIGEN
-# ═══════════════════════════════════════════════════════════
-
-
-def filtrar_por_prioridad_origen(
-    registros: list[dict],
-    col_prioridad: str,
-    prioridades_permitidas: list[str],
-) -> list[dict]:
-    """Descarta registros cuya prioridad de origen NO está permitida.
-
-    Se ejecuta ANTES de preparar_noticias() y de cualquier llamada LLM,
-    ahorrando llamadas a Gemini en noticias que ya fueron clasificadas
-    como BAJA por el monitor.
-
-    Args:
-        registros: lista cruda de dicts tal como viene de Sheets.
-        col_prioridad: nombre de la columna de prioridad en la hoja
-                       (configurable vía COL_PRIORIDAD_ORIGEN o --col-prioridad).
-        prioridades_permitidas: valores aceptados (p. ej. ["ALTA", "MEDIA"]).
-
-    Returns:
-        lista filtrada de registros.
-    """
-    permitidas_upper = {p.upper() for p in prioridades_permitidas}
-
-    # Buscar la columna con variantes flexibles
-    variantes = _MAPEO_COLUMNAS.get("prioridad_origen", [col_prioridad])
-    # Asegurar que el nombre exacto configurado esté en la búsqueda
-    if col_prioridad not in variantes:
-        variantes = [col_prioridad] + list(variantes)
-
-    aceptados = []
-    sin_columna = 0
-    for reg in registros:
-        valor = ""
-        for v in variantes:
-            if v in reg:
-                valor = str(reg[v] or "").strip().upper()
-                break
-
-        if not valor:
-            # Si no existe la columna de prioridad, incluir por defecto
-            sin_columna += 1
-            aceptados.append(reg)
-        elif valor in permitidas_upper:
-            aceptados.append(reg)
-
-    descartados = len(registros) - len(aceptados)
-    if descartados:
-        print(f"\n   🔽 Pre-filtro: {descartados} noticias descartadas "
-              f"(prioridad de origen no en {prioridades_permitidas})")
-    if sin_columna:
-        print(f"   ⚠️  {sin_columna} registros sin columna '{col_prioridad}' "
-              f"— incluidos por defecto")
-    return aceptados
-
-
-# ═══════════════════════════════════════════════════════════
 # CLASIFICACIÓN REGEX (fallback)
 # ═══════════════════════════════════════════════════════════
 
@@ -394,20 +333,22 @@ def clasificar_regex(noticia: dict) -> dict:
         if any(p in texto_lower for p in palabras):
             entes_detectados.append(ente)
 
-    # Cifras comparativas
-    tiene_cifras = any(
-        re.search(p, texto_lower) for p in PATRONES_VALORES_COMPARATIVOS
+    # Cifras del tema (nueva definición estricta: número cerca de palabra
+    # clave del tema). Usa la misma función que el modo LLM para coherencia.
+    # En modo regex NO hay señal LLM, así que cifras_comparativas=False y
+    # confiamos en la proximidad número↔tema.
+    valor_tema_regex = detalles_temas.get(tematica_principal, {}).get("valor")
+    tiene_cifras = _tiene_cifras_del_tema(
+        valor_tema_regex, False, texto_lower,
+        tema_principal=tematica_principal,
     )
 
-    # Prioridad
+    # Prioridad (campo heredado, columna F)
     prioridad = _calcular_prioridad(
         tematica_principal, entes_detectados, tiene_cifras, texto_lower
     )
 
     # prioridad_1 con nueva regla (tema + cifras + ente + temporalidad).
-    # El regex-only no tiene valor_tema del LLM, pero las funciones
-    # _tiene_cifras_del_tema y _tiene_temporalidad escanean el texto.
-    valor_tema_regex = detalles_temas.get(tematica_principal, {}).get("valor")
     prioridad_1 = _calcular_prioridad_1(
         tematica_principal, entes_detectados, texto_lower,
         temporalidad_llm=False, fecha_contextual="",
@@ -659,7 +600,8 @@ def clasificar_noticia(noticia: dict, api_key: str,
     if not isinstance(entes, list):
         entes = []
 
-    cifras = bool(datos.get("tiene_cifras_comparativas", False))
+    # Lo que dijo el LLM (puede ser incorrecto si es permisivo)
+    cifras_llm = bool(datos.get("tiene_cifras_comparativas", False))
 
     texto_completo = (
         f"{noticia.get('titulo', '')} "
@@ -676,11 +618,26 @@ def clasificar_noticia(noticia: dict, api_key: str,
         if any(p in texto_completo for p in palabras):
             entes.append(ente_nombre)
 
-    prioridad = _calcular_prioridad(tema_p, entes, cifras, texto_completo)
+    # Validación estricta de cifras del tema (proximidad número↔tema).
+    # Este es el valor COHERENTE que se usa TANTO para prioridad_1 COMO
+    # para la columna AY. Evita el bug de que el filtro de cifras rechace
+    # una noticia ALTA/MEDIA por desacuerdo entre LLM y validación local.
+    valor_tema = detalles.get(tema_p, {}).get("valor")
+    tiene_cifras_final = _tiene_cifras_del_tema(
+        valor_tema, cifras_llm, texto_completo,
+        tema_principal=tema_p,
+    )
+
+    prioridad = _calcular_prioridad(
+        tema_p, entes, tiene_cifras_final, texto_completo,
+    )
 
     # Extraer señales de temporalidad que vinieron del LLM
     temporalidad_llm = bool(datos.get("tiene_temporalidad", False))
     fecha_contextual = str(datos.get("fecha_contextual", "") or "").strip()
+    declaradas_por_alta_llm = bool(
+        datos.get("cifras_declaradas_por_alta", False)
+    )
 
     # Si el LLM no codificó fecha_contextual, intentar local
     if not fecha_contextual:
@@ -689,27 +646,25 @@ def clasificar_noticia(noticia: dict, api_key: str,
         )
 
     # prioridad_1: SIEMPRE se calcula localmente con reglas estrictas.
-    # Devuelve "ALTA", "MEDIA" o "BAJA" según:
-    # - Requisitos obligatorios (LOS 4): tema + cifras + ente + temporalidad
-    # - ALTA si menciona a Presidente (Noboa) o Ministro (Reimberg)
-    # - MEDIA si solo menciona otros entes
+    # Usa tiene_cifras_final (coherente con la columna AY que se escribirá).
+    # - Requisitos obligatorios: tema + cifras + ente + temporalidad
+    # - ALTA solo si las cifras son DECLARADAS por Noboa o Reimberg
+    # - MEDIA si cumple los 4 requisitos pero cifras no son declaradas por ellos
     # - BAJA si falta alguno de los 4 requisitos
-    # El valor del tema principal se pasa para que el cálculo de cifras
-    # considere lo que el LLM ya extrajo.
-    valor_tema = detalles.get(tema_p, {}).get("valor")
     prioridad_1 = _calcular_prioridad_1(
         tema_p, entes, texto_completo,
         temporalidad_llm=temporalidad_llm,
         fecha_contextual=fecha_contextual,
         valor_tema=valor_tema,
-        cifras_comparativas=cifras,
+        cifras_comparativas=tiene_cifras_final,  # ← coherente con AY
+        declaradas_por_alta_llm=declaradas_por_alta_llm,
     )
 
     return {
         "tematica_principal": tema_p,
         "tematicas_detectadas": temas_det,
         "entes_mencionados": entes,
-        "tiene_cifras_comparativas": cifras,
+        "tiene_cifras_comparativas": tiene_cifras_final,  # ← coherente
         "tiene_temporalidad": temporalidad_llm or bool(fecha_contextual),
         "fecha_contextual": fecha_contextual,
         "detalles_temas": detalles,
@@ -782,22 +737,42 @@ _PATRONES_TEMPORALES_COMP = [
 ]
 
 
+# Ventana (en caracteres) para considerar que un número está asociado
+# a la temática. "500 homicidios" caben en 3 chars; "incautaron 2
+# toneladas de cocaína" caben en ~15 chars.  Con 40 chars cubrimos
+# casos típicos sin generar muchos falsos positivos. Casos ambiguos
+# los resuelve el LLM con el prompt explícito.
+_VENTANA_NUMERO_TEMA_CHARS = 40
+
+
 def _tiene_cifras_del_tema(
     valor_tema,
     cifras_comparativas: bool,
     texto_lower: str,
+    tema_principal: str = "",
 ) -> bool:
-    """Decide si la noticia contiene cifras numéricas relacionadas al tema.
+    """Decide si la noticia contiene cifras numéricas DIRECTAMENTE
+    relacionadas con la temática detectada. Esta es la señal crítica
+    que decide si una noticia es contrastable con la BD del MDI.
 
-    Como el tema de seguridad ya se validó aparte, cualquier cifra razonable
-    en el texto cuenta como cifra del tema. Chequea cuatro fuentes:
-      1) el LLM extrajo un valor numérico para el tema principal
-      2) el LLM marcó tiene_cifras_comparativas = true
-      3) el texto contiene cualquier dígito (excepto años 19xx/20xx sueltos)
-      4) el texto contiene un número escrito en LETRAS (tres, docena, …)
-         o en contexto ("una tonelada", "un hombre asesinado")
+    Reglas:
+      (1) Si el LLM extrajo un valor_tema numérico válido → true
+          (el LLM ya validó la asociación cifra↔tema)
+      (2) Si el LLM marcó tiene_cifras_comparativas=true → true
+          (el LLM afirma que hay cifras del tema)
+      (3) Red de seguridad por proximidad: busca en el texto al menos
+          una palabra clave de la temática (PATRONES_TEMAS) QUE ESTÉ
+          A MENOS DE 60 CARACTERES de un número (dígito o letra).
+          Esto filtra casos como "visitó 3 colegios sobre narcotráfico"
+          donde el 3 no cuantifica la temática.
+
+    NO cuenta como cifra del tema:
+      - años sueltos (2026, 1995)
+      - horas (10am, las 15h)
+      - artículos "un/una" sin sustantivo del tema cercano
+      - números alejados >60 chars de cualquier palabra del tema
     """
-    # (1) valor del LLM
+    # (1) valor del LLM específico para el tema principal
     if valor_tema is not None and str(valor_tema).strip() not in ("", "null"):
         try:
             float(str(valor_tema).replace(",", ""))
@@ -805,24 +780,54 @@ def _tiene_cifras_del_tema(
         except (ValueError, TypeError):
             pass
 
-    # (2) marca de comparativas del LLM
+    # (2) el LLM lo afirmó explícitamente
     if cifras_comparativas:
         return True
 
-    if not texto_lower:
+    if not texto_lower or not tema_principal:
         return False
 
-    # (3) cualquier dígito en el texto (excepto años)
-    if _PATRON_DIGITO.search(texto_lower):
-        return True
+    # (3) Red de seguridad: PROXIMIDAD entre número y palabra del tema
+    patrones_tema = PATRONES_TEMAS.get(tema_principal, [])
+    if not patrones_tema:
+        return False
 
-    # (4a) cifras escritas en letras SIN artículos
-    if _PATRON_NUMERO_LETRAS.search(texto_lower):
-        return True
+    # Posiciones de las palabras clave del tema en el texto
+    posiciones_tema = []
+    for pat in patrones_tema:
+        try:
+            for m in re.finditer(pat, texto_lower):
+                posiciones_tema.append((m.start(), m.end()))
+        except re.error:
+            continue
 
-    # (4b) patrón contextual: "un/una/uno + sustantivo del tema"
-    if re.search(PATRON_CIFRAS_EN_LETRAS, texto_lower):
-        return True
+    if not posiciones_tema:
+        return False
+
+    # Posiciones de números (dígitos o letras con contexto)
+    posiciones_num = []
+    for m in _PATRON_DIGITO.finditer(texto_lower):
+        posiciones_num.append((m.start(), m.end()))
+    for m in _PATRON_NUMERO_LETRAS.finditer(texto_lower):
+        posiciones_num.append((m.start(), m.end()))
+    try:
+        for m in re.finditer(PATRON_CIFRAS_EN_LETRAS, texto_lower):
+            posiciones_num.append((m.start(), m.end()))
+    except re.error:
+        pass
+
+    if not posiciones_num:
+        return False
+
+    # ¿Algún número está dentro de la ventana de alguna palabra del tema?
+    for ns, ne in posiciones_num:
+        for ts, te in posiciones_tema:
+            if ns < ts:
+                distancia = ts - ne  # número antes del tema
+            else:
+                distancia = ns - te  # tema antes del número
+            if 0 <= distancia <= _VENTANA_NUMERO_TEMA_CHARS:
+                return True
 
     return False
 
@@ -941,6 +946,47 @@ def _codificar_fecha_relativa(
     return ""
 
 
+# Patrones compilados para detectar si Noboa/Reimberg declararon cifras
+_PATRONES_DECLARACION_ALTA_COMP = [
+    re.compile(p, re.IGNORECASE) for p in PATRONES_DECLARACION_ALTA
+]
+
+
+def _cifras_declaradas_por_alta(
+    texto_lower: str,
+    tiene_cifras: bool,
+    declaradas_llm: bool = False,
+) -> bool:
+    """Determina si las cifras del tema son DECLARADAS por Noboa o Reimberg.
+
+    Es la señal que distingue ALTA (ellos declaran) de MEDIA (solo mencionados
+    o cifras provienen de otro ente).
+
+    Combina dos fuentes:
+      1) el LLM lo indica (cifras_declaradas_por_alta = true en el JSON)
+      2) red de seguridad regex: encuentra patrones como
+         "Noboa afirmó", "según el Presidente", "Reimberg anunció", etc.
+         en el texto, Y la noticia contiene cifras.
+    """
+    # Sin cifras no puede haber "cifras declaradas por X"
+    if not tiene_cifras:
+        return False
+
+    # Confianza en el LLM
+    if declaradas_llm:
+        return True
+
+    # Red de seguridad por escaneo de texto
+    if not texto_lower:
+        return False
+
+    for pat in _PATRONES_DECLARACION_ALTA_COMP:
+        if pat.search(texto_lower):
+            return True
+
+    return False
+
+
 def _calcular_prioridad_1(
     tema: str,
     entes: list[str],
@@ -949,23 +995,28 @@ def _calcular_prioridad_1(
     fecha_contextual: str = "",
     valor_tema=None,
     cifras_comparativas: bool = False,
+    declaradas_por_alta_llm: bool = False,
 ) -> str:
-    """Calcula prioridad_1 según la regla final acordada con Gaby (29/12/2026).
+    """Calcula prioridad_1 según la regla acordada con Gaby (29/12/2026 pm).
+
+    Lógica refinada: ALTA requiere que Noboa o Reimberg DECLAREN las cifras,
+    no basta con que estén mencionados en la noticia.
 
     Reglas:
     - Requisitos OBLIGATORIOS (LOS CUATRO) para ALTA/MEDIA:
         (1) TEMA real de seguridad (no 'otros_delitos')
         (2) CIFRAS del tema (dígitos o escritas en letras)
-        (3) ENTE institucional mencionado
+        (3) ENTE institucional mencionado (cualquiera del listado)
         (4) TEMPORALIDAD (fecha o expresión temporal)
       Si falta cualquiera → "BAJA".
-      Los 4 juntos permiten el CONTRASTE: qué, cuánto, quién y cuándo.
-    - "ALTA": el ente incluye al Presidente (Daniel Noboa) o al Ministro
-      del Interior (John Reimberg), uno u otro o ambos.
-    - "MEDIA": otros entes (Presidencia-institución, MDI-institución,
-      Policía Nacional, Ministerio de Defensa, SNAI, ECU 911) sin Noboa
-      ni Reimberg.
-    - "BAJA": cualquier otro caso.
+
+    - "ALTA" — se cumplen los 4 requisitos Y las cifras son DECLARADAS por
+      Noboa o Reimberg (p. ej. "Noboa afirmó que hubo 500 homicidios").
+      Si hay cita mixta (Noboa + Policía) y Noboa declara, gana ALTA.
+    - "MEDIA" — se cumplen los 4 requisitos pero las cifras NO son declaradas
+      por Noboa/Reimberg (pueden estar mencionados pero sin ser la fuente,
+      o las cifras vienen de otro ente del listado).
+    - "BAJA" — no cumple alguno de los 4 requisitos.
 
     Returns:
         "ALTA", "MEDIA" o "BAJA".
@@ -975,20 +1026,23 @@ def _calcular_prioridad_1(
     if not es_tema_real:
         return "BAJA"
 
-    # Requisito 2 — Cifras numéricas del tema
-    if not _tiene_cifras_del_tema(valor_tema, cifras_comparativas, texto_lower):
+    # Requisito 2 — Cifras numéricas DIRECTAMENTE del tema (proximidad)
+    tiene_cifras = _tiene_cifras_del_tema(
+        valor_tema, cifras_comparativas, texto_lower,
+        tema_principal=tema,
+    )
+    if not tiene_cifras:
         return "BAJA"
 
     # Requisito 3 — Temporalidad (fecha o expresión temporal)
     if not _tiene_temporalidad(texto_lower, temporalidad_llm, fecha_contextual):
         return "BAJA"
 
-    # Requisito 4 — Al menos un ente mencionado.
-    # Chequea tanto la lista del LLM como palabras en el texto.
+    # Requisito 4 — Al menos un ente mencionado (cualquiera del listado).
+    # Chequea tanto la lista del LLM como palabras en el texto (red de seguridad).
     entes_alta = [e for e in entes if e in ENTES_ELEVAN_PRIORIDAD_1]
     entes_media = [e for e in entes if e in ENTES_ELEVAN_MEDIA]
 
-    # Red de seguridad por escaneo de texto (por si el LLM los omitió)
     if not entes_alta and texto_lower:
         for ente_nombre in ENTES_ELEVAN_PRIORIDAD_1:
             palabras = ENTES[ente_nombre]
@@ -1003,15 +1057,19 @@ def _calcular_prioridad_1(
                 entes_media.append(ente_nombre)
                 break
 
-    # ALTA gana sobre MEDIA: si menciona a Noboa/Reimberg es ALTA
-    # aunque también mencione a Policía u otros
-    if entes_alta:
-        return "ALTA"
-    if entes_media:
-        return "MEDIA"
+    # Si ningún ente mencionado → BAJA
+    if not entes_alta and not entes_media:
+        return "BAJA"
 
-    # Sin ningún ente → BAJA
-    return "BAJA"
+    # Decidir ALTA vs MEDIA por QUIÉN DECLARA las cifras
+    # ALTA solo si Noboa/Reimberg declaran (no solo mencionados)
+    if entes_alta and _cifras_declaradas_por_alta(
+        texto_lower, tiene_cifras, declaradas_por_alta_llm,
+    ):
+        return "ALTA"
+
+    # Resto de casos con los 4 requisitos → MEDIA
+    return "MEDIA"
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1346,11 +1404,6 @@ def main():
         help="Clasificar solo con regex, sin usar Gemini",
     )
     parser.add_argument(
-        "--incluir-baja",
-        action="store_true",
-        help="Incluir noticias de prioridad BAJA en la salida",
-    )
-    parser.add_argument(
         "--limite",
         type=int,
         default=0,
@@ -1372,13 +1425,6 @@ def main():
         "--sin-duplicados",
         action="store_true",
         help="Omitir detección de duplicados",
-    )
-    parser.add_argument(
-        "--col-prioridad",
-        type=str,
-        default=None,
-        help="Nombre de la columna de prioridad en hoja origen "
-             f"(default: {COL_PRIORIDAD_ORIGEN})",
     )
     args = parser.parse_args()
 
@@ -1555,6 +1601,43 @@ def main():
         print("   No se escribirá nada en Validacion.")
         sys.exit(0)
 
+    # ── 2º filtro: tiene_cifras_comparativas = SI ──
+    # Requisito adicional de Gaby (31/12/2026): solo escribir noticias cuya
+    # cifra numérica está DIRECTAMENTE asociada a la temática detectada.
+    # Esto garantiza que la noticia es realmente contrastable con la BD MDI.
+    noticias_con_cifras = []
+    clasificaciones_con_cifras = []
+    descartadas_sin_cifras = []
+    for noticia, clasif in zip(noticias, clasificaciones):
+        if clasif.get("tiene_cifras_comparativas"):
+            noticias_con_cifras.append(noticia)
+            clasificaciones_con_cifras.append(clasif)
+        else:
+            descartadas_sin_cifras.append((noticia, clasif))
+
+    total_sin_cifras = len(descartadas_sin_cifras)
+
+    print(f"\n🔢 Filtro por cifras del tema (solo con cifra directa):")
+    print(f"   ✅ Pasan filtro:  {len(noticias_con_cifras)}")
+    print(f"   🚫 Descartadas (sin cifra del tema): {total_sin_cifras}")
+    if descartadas_sin_cifras:
+        print(f"   Detalle de descartadas (hasta 10):")
+        for n, c in descartadas_sin_cifras[:10]:
+            titulo = n.get("titulo", "")[:75]
+            tema = c.get("tematica_principal", "?")
+            p1 = c.get("prioridad_1", "?")
+            print(f"     - [{tema}, p1={p1}] {titulo}")
+        if total_sin_cifras > 10:
+            print(f"     ... y {total_sin_cifras - 10} más")
+
+    noticias = noticias_con_cifras
+    clasificaciones = clasificaciones_con_cifras
+
+    if not noticias:
+        print("\n⚠️  Ninguna noticia pasó el filtro de cifras del tema.")
+        print("   No se escribirá nada en Validacion.")
+        sys.exit(0)
+
     # ── Duplicados ──
     duplicados_map = {}
     if not args.sin_duplicados and not args.solo_regex and len(noticias) >= 2:
@@ -1595,9 +1678,10 @@ def main():
     print("\n" + "=" * 60)
     print("RESUMEN")
     print(f"  {lote_str}")
-    print(f"  Noticias leídas:      {total_inicial}")
-    print(f"  Descartadas (p1=''):  {total_descartadas}")
-    print(f"  Escritas a Validacion: {len(filas)}")
+    print(f"  Noticias leídas:         {total_inicial}")
+    print(f"  Descartadas (p1=BAJA):   {total_descartadas}")
+    print(f"  Descartadas (sin cifra): {total_sin_cifras}")
+    print(f"  Escritas a Validacion:   {len(filas)}")
     print("  Prioridad (origen Captura):")
     for p in ["ALTA", "MEDIA", "BAJA"]:
         if p in conteo_origen:
