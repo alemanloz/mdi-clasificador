@@ -132,17 +132,6 @@ NUMEROS_EN_LETRAS = [
 ]
 
 # ═══════════════════════════════════════════════════════════
-# PRE-FILTRO DE LECTURA — DESACTIVADO
-# ═══════════════════════════════════════════════════════════
-# La columna "prioridad" que viene de Captura proviene de un proceso
-# externo poco fiable. Por decisión de Gaby (03/12/2026) se eliminó el
-# pre-filtro: el LLM ahora evalúa TODAS las noticias de Captura. Solo
-# las que terminen con prioridad_1 ∈ {ALTA, MEDIA} se escribirán en
-# Validacion (filtro post-clasificación en clasificador.py).
-COL_PRIORIDAD_ORIGEN = "prioridad"
-PRIORIDADES_PERMITIDAS = []   # lista vacía = sin pre-filtro, procesa todo
-
-# ═══════════════════════════════════════════════════════════
 # PRIORIZACIÓN (cálculo interno del clasificador)
 # ═══════════════════════════════════════════════════════════
 # "prioridad" (col F) — campo heredado; se copia desde Captura y no se
@@ -191,6 +180,63 @@ ENTES_ELEVAN_MEDIA = [
 PALABRAS_ENTES_ELEVAN_MEDIA = []
 for _e in ENTES_ELEVAN_MEDIA:
     PALABRAS_ENTES_ELEVAN_MEDIA.extend(ENTES[_e])
+
+# ═══════════════════════════════════════════════════════════
+# DETECCIÓN DE "DECLARACIÓN" por ente ALTA (Noboa / Reimberg)
+# ═══════════════════════════════════════════════════════════
+# Una noticia es ALTA cuando Noboa o Reimberg DECLARAN las cifras del
+# tema (son la fuente directa), no cuando solo aparecen mencionados.
+# La distinción fina la hace el LLM; estos patrones son red de seguridad.
+
+VERBOS_DECLARATIVOS = [
+    "dijo", "afirmó", "afirmo", "anunció", "anuncio", "declaró", "declaro",
+    "confirmó", "confirmo", "informó", "informo", "aseguró", "aseguro",
+    "detalló", "detallo", "precisó", "preciso", "reportó", "reporto",
+    "señaló", "senalo", "senaló", "manifestó", "manifesto", "indicó",
+    "indico", "expresó", "expreso", "comunicó", "comunico", "ratificó",
+    "ratifico", "reveló", "revelo", "sostuvo", "advirtió", "advirtio",
+    "destacó", "destaco", "subrayó", "subrayo", "enfatizó", "enfatizo",
+    "comentó", "comento", "explicó", "explico", "resaltó", "resalto",
+    "publicó", "publico", "presentó", "presento", "dio a conocer",
+    "hizo pública", "hizo publico", "emitió", "emitio",
+]
+
+# Nombres/menciones que identifican a Noboa o Reimberg como sujeto
+_MENCIONES_ENTE_ALTA = (
+    r"(?:daniel\s+noboa|noboa|presidente|el\s+mandatario|john\s+reimberg|"
+    r"reimberg|ministro\s+del\s+interior|el\s+ministro)"
+)
+
+_VERBOS_DECL_REGEX = (
+    r"dijo|afirm[oó]|anunci[oó]|declar[oó]|confirm[oó]|inform[oó]|"
+    r"asegur[oó]|detall[oó]|precis[oó]|report[oó]|se[ñn]al[oó]|"
+    r"manifest[oó]|indic[oó]|expres[oó]|comunic[oó]|ratific[oó]|"
+    r"revel[oó]|sostuvo|advirti[oó]|destac[oó]|subray[oó]|enfatiz[oó]|"
+    r"coment[oó]|explic[oó]|resalt[oó]|publicó|publico|present[oó]|"
+    r"emiti[oó]|dio\s+a\s+conocer|hizo\s+p[uú]blic[oa]"
+)
+
+# Patrones de "ente ALTA + declaración": el ente va antes del verbo con
+# máximo UNA palabra intermedia (adverbio corto como "ayer", "también"),
+# para evitar falsos positivos como "Noboa la policía informó" donde el
+# verdadero sujeto del verbo es otro.
+# Palabras cortas aceptadas entre ente y verbo: adverbios comunes.
+_ADVERBIO_INTERMEDIO = (
+    r"(?:ayer|hoy|ahora|tambi[eé]n|ya|no|s[ií]|solo|a[uú]n|incluso|"
+    r"adem[aá]s|luego|despu[eé]s|antes|siempre|nunca|quiz[aá]s)"
+)
+
+PATRONES_DECLARACION_ALTA = [
+    # 1a) "Noboa/Reimberg + verbo declarativo" directo
+    r"\b" + _MENCIONES_ENTE_ALTA + r"\s+(?:" + _VERBOS_DECL_REGEX + r")\b",
+    # 1b) "Noboa/Reimberg + adverbio corto + verbo declarativo"
+    r"\b" + _MENCIONES_ENTE_ALTA + r"\s+" + _ADVERBIO_INTERMEDIO + r"\s+(?:" + _VERBOS_DECL_REGEX + r")\b",
+    # 2) "Según / De acuerdo a / Conforme a + Noboa/Reimberg"
+    r"\b(?:seg[uú]n|de\s+acuerdo\s+(?:a|con|al)|conforme\s+(?:a|al))\s+"
+    r"(?:(?:el|la|los|las|al|el\s+se[ñn]or)\s+)?" + _MENCIONES_ENTE_ALTA,
+    # 3) 'verbo declarativo + (el/la) + Noboa/Reimberg' — cita invertida
+    r"\b(?:" + _VERBOS_DECL_REGEX + r")\s+(?:(?:el|la)\s+)?" + _MENCIONES_ENTE_ALTA,
+]
 
 # ═══════════════════════════════════════════════════════════
 # DETECCIÓN DE TEMPORALIDAD (requisito nuevo para prioridad_1)
@@ -408,6 +454,36 @@ INSTRUCCIONES CRÍTICAS PARA EXTRAER VALORES NUMÉRICOS (léelas con atención):
 - "tipo_valor" debe ser: "absoluto" (cantidad), "porcentaje" (%), "tasa" (por 100mil hab),
   o "comparativo" (aumento/disminución respecto a otro periodo).
 
+CAMPO "tiene_cifras_comparativas" — CRÍTICO. Define si la noticia es contrastable.
+  Marca true SOLO si existe AL MENOS UN valor numérico (entero o porcentaje) que
+  esté DIRECTAMENTE RELACIONADO con alguna de las temáticas DETECTADAS en esta
+  noticia. No basta con que haya cualquier número — el número debe cuantificar
+  el tema de seguridad.
+
+  EJEMPLOS CORRECTOS (true):
+    * tema=homicidios_intencionales, texto "500 homicidios en Guayas"
+      → true (500 cuantifica homicidios)
+    * tema=narcotrafico, texto "incautaron 2 toneladas de cocaína"
+      → true (2 cuantifica cocaína/narcotráfico)
+    * tema=operativos, texto "subieron 15% comparado con noviembre"
+      → true (15% cuantifica variación de operativos)
+    * tema=demas_detenciones, texto "capturaron a tres sospechosos"
+      → true (tres cuantifica detenciones)
+    * tema=armas_explosivos, texto "decomisó 47 fusiles y 300 municiones"
+      → true (47 cuantifica armas)
+
+  EJEMPLOS INCORRECTOS (false):
+    * tema=narcotrafico, texto "la policía visitó 3 colegios sobre droga"
+      → false (3 cuantifica colegios, no el narcotráfico)
+    * tema=homicidios_intencionales, texto "en 2026 hubo violencia"
+      → false (2026 es año, no cuantifica homicidios)
+    * tema=operativos, texto "el ministro habló del tema a las 10am"
+      → false (10am es hora, no cuantifica operativos)
+    * tema=estados_de_excepcion, texto "la semana pasada aumentaron casos"
+      → false ("la semana pasada" es temporalidad, no cifra)
+    * cualquier tema sin ningún número en el texto
+      → false
+
 ENTES INSTITUCIONALES (lista exacta — usar estos nombres en "entes_mencionados"):
   - "Presidente"               (menciones: presidente, Noboa, Daniel Noboa)
   - "Presidencia"              (menciones: Presidencia, decreto ejecutivo, gobierno nacional)
@@ -439,16 +515,31 @@ cuánto (cifra), quién lo dijo o actuó (ente), y cuándo ocurrió (temporalida
 
 Si cualquiera de los CUATRO falta → prioridad_1 = "BAJA".
 
-Si se cumplen los tres requisitos, decide ALTA vs MEDIA por quién es el ente:
-- "ALTA" — la noticia menciona al PRESIDENTE DANIEL NOBOA o al MINISTRO DEL
-  INTERIOR JOHN REIMBERG (uno u otro o ambos, como actor, fuente o cita).
-  Pueden detectarse por: "Presidente", "Daniel Noboa", "Noboa", "Ministro del
-  Interior", "John Reimberg", "Reimberg". En "entes_mencionados" usa los
-  nombres "Presidente" y/o "Ministro".
-- "MEDIA" — la noticia menciona a cualquier ente del listado EXCEPTO a Noboa o
-  Reimberg: Presidencia (institución sin cita a Noboa), Ministerio del Interior
-  (institución sin cita a Reimberg), Policía Nacional, Ministerio de Defensa
-  Nacional, SNAI o ECU 911.
+Si se cumplen los cuatro requisitos, decide ALTA vs MEDIA por QUIÉN DECLARA
+las cifras — no basta con que Noboa o Reimberg estén mencionados:
+- "ALTA" — las CIFRAS del tema son DECLARADAS, ANUNCIADAS o CONFIRMADAS
+  directamente por el PRESIDENTE DANIEL NOBOA o por el MINISTRO DEL INTERIOR
+  JOHN REIMBERG (uno u otro, o ambos). Ejemplos de patrones que lo indican:
+    · "Noboa afirmó que hubo 500 homicidios"
+    · "Reimberg anunció la incautación de 2 toneladas"
+    · "Según el Presidente, los operativos subieron 15%"
+    · "El Ministro del Interior detalló que capturaron a 23 personas"
+  Si Noboa/Reimberg solo aparecen mencionados (visitaron un lugar, asistieron
+  a una reunión, fueron criticados, etc.) pero las CIFRAS las da otro actor
+  (la Policía, un reportero, una ONG, una fuente anónima), NO es ALTA.
+- "MEDIA" — se cumplen los 4 requisitos pero las cifras NO son declaradas
+  por Noboa ni Reimberg. Esto incluye:
+    · Noboa o Reimberg mencionados sin ser la fuente de las cifras
+    · Las cifras las declara otro ente: Policía Nacional, Presidencia como
+      institución (sin cita directa a Noboa), Ministerio del Interior como
+      institución (sin cita directa a Reimberg), Ministerio de Defensa,
+      SNAI o ECU 911
+    · Las cifras aparecen sin un declarante explícito, pero sí hay un ente
+      del listado mencionado en la noticia.
+
+CAMPO ESPECIAL "cifras_declaradas_por_alta" — true SOLO si las cifras del tema
+son declaradas directamente por Noboa o Reimberg (criterio ALTA). false si
+las cifras provienen de otra fuente o si no hay cifras.
 
 CAMPO ESPECIAL "fecha_contextual" — codifica la temporalidad a formato YYYY-MM-DD
 cuando sea posible, usando la FECHA de la noticia como referencia. Ejemplos:
@@ -467,6 +558,7 @@ Responde EXACTAMENTE con este formato JSON (sin texto adicional):
   "tiene_cifras_comparativas": true/false,
   "tiene_temporalidad": true/false,
   "fecha_contextual": "YYYY-MM-DD o expresión literal o cadena vacía",
+  "cifras_declaradas_por_alta": true/false,
   "prioridad_1": "ALTA o MEDIA o BAJA",
   "homicidios_intencionales": {{"detectado": "SI/NO", "valor": null, "tipo_valor": null}},
   "toques_de_queda": {{"detectado": "SI/NO", "valor": null, "tipo_valor": null}},
